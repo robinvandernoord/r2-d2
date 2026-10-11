@@ -64,7 +64,10 @@ pub struct AuthOptions {
 pub struct OverviewOptions {}
 
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Default, Parser)]
-pub struct UploadOptions {}
+pub struct UploadOptions {
+    #[arg(help = "File to upload to the configured R2 bucket")]
+    pub file: String,
+}
 
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Default, Parser)]
 pub struct InitOptions {
