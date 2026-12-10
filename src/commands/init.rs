@@ -268,7 +268,7 @@ fn may_create_access_keys(
     options: &InitOptions,
 ) -> bool {
     settings.is_cloudflare()
-        && !settings.has_access_keys()
+        && !settings.has_any_access_key()
         && !options.no
         && (options.create_access_keys || !options.no_interaction)
 }
@@ -338,7 +338,7 @@ async fn get_or_init_r2_config(options: &InitOptions) -> anyhow::Result<InitConf
 
     // without prompts, missing keys are created when that was asked for
     create_access_keys |= options.no_interaction && may_create_access_keys(&settings, options);
-    if create_access_keys && !settings.has_access_keys() {
+    if create_access_keys && !settings.has_any_access_key() {
         requirements.s3 = false;
     } else {
         create_access_keys = false;
@@ -348,7 +348,7 @@ async fn get_or_init_r2_config(options: &InitOptions) -> anyhow::Result<InitConf
         let could_create = options.no_interaction
             && !options.create_access_keys
             && settings.is_cloudflare()
-            && !settings.has_access_keys();
+            && !settings.has_any_access_key();
 
         if could_create {
             anyhow!(

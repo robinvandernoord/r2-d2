@@ -735,6 +735,11 @@ impl R2D2Builder {
         self.aws_access_key_id.is_some() && self.aws_secret_access_key.is_some()
     }
 
+    /// One of the two is enough to not create new keys: the other half is missing, not the pair.
+    pub const fn has_any_access_key(&self) -> bool {
+        self.aws_access_key_id.is_some() || self.aws_secret_access_key.is_some()
+    }
+
     /// The non-secret, project-level settings of `self` that are not yet stored in `stored`,
     /// as lines for a config file. Credentials are deliberately left out.
     pub fn unsaved_project_settings(

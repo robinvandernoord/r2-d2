@@ -470,8 +470,13 @@ pub async fn prompt_bucket_config(
             .get("R2_SECRET_ACCESS_KEY")
             .is_none_or(String::is_empty);
 
+    // half a pair is completed by hand, not replaced by a new pair
+    let no_keys = ["R2_ACCESS_KEY_ID", "R2_SECRET_ACCESS_KEY"]
+        .iter()
+        .all(|key| existing.get(*key).is_none_or(String::is_empty));
+
     let create_keys = match missing_keys {
-        MissingKeys::OfferToCreate { yes, no } if keys_missing => do_confirm_with_initial(
+        MissingKeys::OfferToCreate { yes, no } if no_keys => do_confirm_with_initial(
             format!(
                 "No R2 access keys found. Create keys that only work for bucket `{chosen_bucket}` now? (uses your API token, which has to be allowed to create API tokens)"
             ),

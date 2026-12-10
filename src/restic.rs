@@ -316,7 +316,10 @@ fn check_destination(
             root.display()
         );
     }
-    if job.is_file && root.is_dir() {
+    // a link on disk that takes the place of a link from the snapshot is replaced, wherever it points
+    let replaces_link = job.node.is_symlink() && is_symlink(root);
+
+    if job.is_file && root.is_dir() && !replaces_link {
         bail!(
             "`{}` is a file in the snapshot but a directory on disk. {hint}",
             root.display()
@@ -331,7 +334,7 @@ fn check_destination(
 
     for entry in nodes {
         let (path, node) = entry?;
-        let on_disk = root.join(&path);
+        let on_disk = job.on_disk(&path);
 
         if !node.is_symlink() && is_symlink(&on_disk) {
             bail!(
@@ -362,7 +365,7 @@ fn existing_symlinks(
             continue;
         }
 
-        let on_disk = job.destination.join(&path);
+        let on_disk = job.on_disk(&path);
         if let Ok(target) = std::fs::read_link(&on_disk) {
             let changed = target != node.node_type.to_link();
             links.push((on_disk, changed));
@@ -411,6 +414,24 @@ struct RestoreJob {
 }
 
 impl RestoreJob {
+    /// Where an entry of this job ends up. For a single file or link rustic lists the item under its own
+    /// name, while the destination already is that item.
+    fn on_disk(
+        &self,
+        relative: &Path,
+    ) -> PathBuf {
+        if self.is_file {
+            self.destination.clone()
+        } else {
+            self.destination.join(relative)
+        }
+    }
+
+    /// The job is one symbolic link, not a file or a directory.
+    const fn is_single_link(&self) -> bool {
+        self.is_file && self.node.is_symlink()
+    }
+
     fn destination(
         &self,
         create: bool,
@@ -483,14 +504,62 @@ fn find_snapshot(
     Ok(snapshot)
 }
 
+/// A path given on the command line, the way the snapshot stores it.
+///
+/// `backup` resolves symbolic links in the paths it is given, but stores links inside those as links. So only
+/// the part up to a backed-up path is resolved here (`~/project/a` when `~/project` is a link to what was
+/// backed up); the rest is taken literally, also when it is a link on disk now.
+fn path_in_snapshot(
+    roots: &[PathBuf],
+    path: &Path,
+) -> PathBuf {
+    if roots.iter().any(|root| path.starts_with(root)) {
+        return path.to_path_buf();
+    }
+
+    for ancestor in path.ancestors() {
+        let Ok(resolved) = ancestor.canonicalize() else {
+            continue;
+        };
+
+        if roots.contains(&resolved)
+            && let Ok(rest) = path.strip_prefix(ancestor)
+        {
+            return resolved.join(rest).components().collect();
+        }
+    }
+
+    // a directory above the backed-up paths (which needs a target): there are no stored links to mix up
+    match path.canonicalize() {
+        Ok(resolved) if roots.iter().any(|root| root.starts_with(&resolved)) => resolved,
+        _ => path.to_path_buf(),
+    }
+}
+
 /// Split a restore into the parts of the snapshot that are wanted and where each of them goes.
 fn restore_jobs(
     repo: &IndexedRepository,
     snapshot: &SnapshotFile,
     request: &RestoreRequest,
 ) -> anyhow::Result<Vec<RestoreJob>> {
+    let roots: Vec<PathBuf> = snapshot.paths.iter().map(PathBuf::from).collect();
+
     // a file or directory of the snapshot, by its (absolute) path
-    let part = |path: &Path| -> anyhow::Result<(String, rustic_core::repofile::Node)> {
+    let part = |path: &Path| -> anyhow::Result<(PathBuf, String, rustic_core::repofile::Node)> {
+        let path = &path_in_snapshot(&roots, path);
+
+        // Without a target the destination is the path itself, and rustic compares (and with `delete`:
+        // empties) everything below it. So it has to be something that was backed up, not a directory above
+        // it that the snapshot only passes through.
+        if request.target.is_none() && !roots.iter().any(|root| path.starts_with(root)) {
+            bail!(
+                "`{}` is not inside what snapshot {} backed up ({}), so it can only be restored somewhere else: add --target.",
+                path.display(),
+                short_id(snapshot),
+                snapshot.paths
+            );
+        }
+
         let Some(source) = path.to_str().filter(|_| path.is_absolute()) else {
             bail!(
                 "`{}` is not an absolute, unicode path in the snapshot.",
@@ -508,13 +577,13 @@ fn restore_jobs(
                 )
             })?;
 
-        Ok((source.to_string(), node))
+        Ok((path.clone(), source.to_string(), node))
     };
 
     // Rustic compares the snapshot against everything below the destination, so "original paths" is done per
     // backed-up path. Restoring the whole tree to `/` would scan (and with `delete`: empty!) the entire disk.
     let jobs: Vec<RestoreJob> = if let Some(subpath) = &request.subpath {
-        let (source, node) = part(subpath)?;
+        let (subpath, source, node) = part(subpath)?;
         let is_file = !node.is_dir();
 
         let destination = match &request.target {
@@ -551,13 +620,13 @@ fn restore_jobs(
         includes
             .iter()
             .map(|include| {
-                let (source, node) = part(include)?;
+                let (include, source, node) = part(include)?;
                 let is_file = !node.is_dir();
 
                 // below a target: the full path, like a complete restore lays things out
                 let destination = request.target.as_ref().map_or_else(
                     || include.clone(),
-                    |target| target.join(include.strip_prefix("/").unwrap_or(include)),
+                    |target| target.join(include.strip_prefix("/").unwrap_or(&include)),
                 );
 
                 Ok(RestoreJob {
@@ -644,7 +713,8 @@ pub fn restore(
 
         // a destination that does not exist yet is planned against an empty directory
         let scratch;
-        let destination = if job.destination.exists() {
+        // (a single link is never compared with what the link on disk points to)
+        let destination = if job.destination.exists() && !job.is_single_link() {
             job.destination(false)?
         } else {
             scratch = EmptyDir::new()?;
@@ -682,6 +752,12 @@ pub fn restore(
 
     // 2. actually restore
     for job in &jobs {
+        // rustic looks at what the destination is now; a link to a directory would make it restore into
+        // that directory, so the link on disk goes first
+        if job.is_single_link() {
+            remove_existing_symlinks(job, repo.ls(&job.node, &ls_opts)?)?;
+        }
+
         let destination = job.destination(true)?;
         let nodes = repo.ls(&job.node, &ls_opts)?;
 
@@ -842,6 +918,7 @@ pub fn parse_keep_duration(text: &str) -> anyhow::Result<Duration> {
     const HOUR: u64 = 60 * 60;
     const DAY: u64 = 24 * HOUR;
     // the average month and year, the same numbers `humantime` (and with it rustic) uses
+    const MAX_YEARS: u64 = 1000;
     const UNITS: [(char, u64); 4] = [('y', 31_557_600), ('m', 2_630_016), ('d', DAY), ('h', HOUR)];
 
     let invalid = || {
@@ -877,6 +954,10 @@ pub fn parse_keep_duration(text: &str) -> anyhow::Result<Duration> {
 
     if !digits.is_empty() || next_unit == 0 {
         return Err(invalid());
+    }
+    // far more than any backup is old, and short of what date arithmetic can take
+    if seconds > MAX_YEARS * UNITS[0].1 {
+        bail!("`{text}` is too long: --keep-within takes at most {MAX_YEARS} years.");
     }
 
     Ok(Duration::from_secs(seconds))
@@ -1050,7 +1131,7 @@ fn is_snapshot_id(text: &str) -> bool {
 /// Remove snapshots, either the given ones or whatever the keep policy does not want to keep.
 ///
 /// The plan is made first. `confirm` then gets to see it and may veto it; it is only called when there is
-/// something to remove, and never for dry runs. Removing a snapshot does not free any storage by itself,
+/// something to remove, and never for dry runs. A requested prune also runs when nothing is removed. Removing a snapshot does not free any storage by itself,
 /// that is what [`prune`] (or `request.prune`) is for.
 pub fn forget(
     repo: ResticRepository,
@@ -1080,26 +1161,41 @@ pub fn forget(
         });
     }
 
-    if remove.is_empty() || !confirm(&plan) {
-        return Ok(ForgetOutcome {
-            plan,
-            removed: false,
-            prune: None,
-        });
+    let removed = !remove.is_empty();
+
+    if removed {
+        if !confirm(&plan) {
+            return Ok(ForgetOutcome {
+                plan,
+                removed: false,
+                prune: None,
+            });
+        }
+
+        repo.delete_snapshots(&remove)
+            .context("Could not remove the snapshots")?;
     }
 
-    repo.delete_snapshots(&remove)
-        .context("Could not remove the snapshots")?;
-
+    // also when there was nothing to forget: packs that an earlier prune marked may be due by now
     let prune = request
         .prune
         .as_ref()
         .map(|prune| prune_open(&repo, prune, &[]))
-        .transpose()?;
+        .transpose()
+        .with_context(|| {
+            if removed {
+                format!(
+                    "{} snapshot(s) were removed, but the prune after that failed (run `r2-d2 prune` to try again)",
+                    remove.len()
+                )
+            } else {
+                "No snapshots were removed, and the prune failed".to_string()
+            }
+        })?;
 
     Ok(ForgetOutcome {
         plan,
-        removed: true,
+        removed,
         prune,
     })
 }
@@ -2063,6 +2159,11 @@ mod tests {
             assert!(error.to_string().contains("is not a duration"), "{error}");
         }
         assert!(parse_keep_duration("99999999999999999999y").is_err());
+        assert_eq!(seconds("1000y"), 1000 * 31_557_600);
+        for too_long in ["1001y", "300000y", "1000y1h"] {
+            let error = parse_keep_duration(too_long).expect_err(too_long);
+            assert!(error.to_string().contains("at most 1000 years"), "{error}");
+        }
     }
 
     #[test]
@@ -2390,6 +2491,37 @@ mod tests {
     }
 
     #[test]
+    fn forget_with_prune_also_prunes_when_nothing_is_forgotten() {
+        let repo_dir = tempfile::tempdir().expect("tempdir");
+        let source = tempfile::tempdir().expect("tempdir");
+        init_repository(repository(repo_dir.path(), PASSWORD)).expect("init");
+        backup_on(repo_dir.path(), source.path(), "h", "2026-01-01", &[], "1");
+
+        // a pack file that no index knows, like an interrupted backup leaves behind
+        let stray = repo_dir.path().join("data/ff").join("ff".repeat(32));
+        write(&stray, "left behind");
+        let packs = pack_count(repo_dir.path());
+
+        let request = ForgetRequest {
+            prune: Some(PruneRequest {
+                instant_delete: true,
+                ..Default::default()
+            }),
+            ..keep_last(5)
+        };
+        let outcome = forget(repository(repo_dir.path(), PASSWORD), &request, |_| {
+            panic!("nothing to confirm")
+        })
+        .expect("forget");
+
+        assert!(!outcome.removed);
+        assert_eq!(outcome.prune.expect("pruned anyway").packs_deleted, 1);
+        assert_eq!(pack_count(repo_dir.path()), packs - 1);
+        assert!(!stray.exists());
+        assert_eq!(remaining_ids(repo_dir.path()).len(), 1);
+    }
+
+    #[test]
     #[allow(clippy::too_many_lines)]
     fn prune_gives_storage_back_and_restic_still_reads_the_repository() {
         let repo_dir = tempfile::tempdir().expect("tempdir");
@@ -2692,6 +2824,151 @@ mod tests {
         assert!(error.contains("is not an absolute"), "{error}");
 
         assert!(!elsewhere.exists());
+    }
+
+    /// A repository with one snapshot of `<dir>/project`, which holds `real/a.txt` and the link `link -> real`.
+    fn repository_with_link(
+        repo_dir: &Path,
+        dir: &Path,
+    ) -> PathBuf {
+        let project = dir.canonicalize().expect("canonical").join("project");
+        write(&project.join("real/a.txt"), "from the backup");
+        std::os::unix::fs::symlink("real", project.join("link")).expect("symlink");
+
+        init_repository(repository(repo_dir, PASSWORD)).expect("init");
+        let request = BackupRequest {
+            paths: vec![project.clone()],
+            host: Some("testhost".to_string()),
+            ..Default::default()
+        };
+        backup(repository(repo_dir, PASSWORD), &request).expect("backup");
+
+        project
+    }
+
+    #[test]
+    fn a_directory_above_the_backup_is_never_restored_in_place() {
+        let repo_dir = tempfile::tempdir().expect("tempdir");
+        let dir = tempfile::tempdir().expect("tempdir");
+        let project = repository_with_link(repo_dir.path(), dir.path());
+        let parent = project.parent().expect("has parent").to_path_buf();
+        write(&parent.join("not-in-the-backup.txt"), "keep me");
+
+        for (subpath, includes) in [
+            (Some(parent.clone()), vec![]),
+            (Some(PathBuf::from("/")), vec![]),
+            (None, vec![parent.clone()]),
+            (None, vec![PathBuf::from("/")]),
+        ] {
+            let request = RestoreRequest {
+                subpath,
+                includes,
+                delete: true,
+                ..restore_request(None)
+            };
+            let error = restore(repository(repo_dir.path(), PASSWORD), &request, |_, _| {
+                panic!("nothing to confirm")
+            })
+            .expect_err("refused")
+            .to_string();
+
+            assert!(error.contains("add --target"), "{error}");
+        }
+        assert_eq!(
+            fs::read_to_string(parent.join("not-in-the-backup.txt")).expect("still there"),
+            "keep me"
+        );
+
+        // somewhere else it is fine: the directories that lead to the backup come along
+        let target = dir.path().join("elsewhere");
+        let request = RestoreRequest {
+            subpath: Some(parent),
+            ..restore_request(Some(&target))
+        };
+        restore(repository(repo_dir.path(), PASSWORD), &request, |_, _| true).expect("restore");
+        assert_eq!(
+            fs::read_to_string(target.join("project/real/a.txt")).expect("restored"),
+            "from the backup"
+        );
+        assert_eq!(
+            fs::read_link(target.join("project/link")).expect("a link"),
+            PathBuf::from("real")
+        );
+    }
+
+    #[test]
+    fn links_inside_a_snapshot_are_taken_literally() {
+        let repo_dir = tempfile::tempdir().expect("tempdir");
+        let dir = tempfile::tempdir().expect("tempdir");
+        let project = repository_with_link(repo_dir.path(), dir.path());
+
+        // the link itself is what is asked for, not the directory it points to
+        let target = dir.path().join("target");
+        let request = RestoreRequest {
+            subpath: Some(project.join("link")),
+            ..restore_request(Some(&target))
+        };
+        let outcome =
+            restore(repository(repo_dir.path(), PASSWORD), &request, |_, _| true).expect("restore");
+        assert_eq!(
+            outcome.summary.sources,
+            vec![project.join("link").display().to_string()]
+        );
+        assert_eq!(
+            fs::read_link(target.join("link")).expect("a link"),
+            PathBuf::from("real")
+        );
+
+        // in place: a link that points somewhere else now is put back, and what it points to is left alone
+        write(&project.join("other/a.txt"), "not from the backup");
+        fs::remove_file(project.join("link")).expect("remove");
+        std::os::unix::fs::symlink("other", project.join("link")).expect("symlink");
+
+        let request = RestoreRequest {
+            subpath: Some(project.join("link")),
+            ..restore_request(None)
+        };
+        let outcome =
+            restore(repository(repo_dir.path(), PASSWORD), &request, |_, _| true).expect("restore");
+        assert_eq!(outcome.summary.files_overwritten, 1);
+        assert_eq!(
+            fs::read_link(project.join("link")).expect("a link"),
+            PathBuf::from("real")
+        );
+        assert_eq!(
+            fs::read_to_string(project.join("other/a.txt")).expect("untouched"),
+            "not from the backup"
+        );
+
+        // a path through that link is not in the snapshot (the file is stored as `real/a.txt`)
+        let request = RestoreRequest {
+            subpath: Some(project.join("link/a.txt")),
+            ..restore_request(None)
+        };
+        let error = restore(repository(repo_dir.path(), PASSWORD), &request, |_, _| true)
+            .expect_err("refused")
+            .to_string();
+        assert!(error.contains("is not part of snapshot"), "{error}");
+
+        // a link that leads to the backed-up directory is resolved, like `backup` does
+        let alias = dir.path().join("alias");
+        std::os::unix::fs::symlink(&project, &alias).expect("symlink");
+        write(&project.join("real/a.txt"), "changed");
+
+        let request = RestoreRequest {
+            subpath: Some(alias.join("real/a.txt")),
+            ..restore_request(None)
+        };
+        let outcome =
+            restore(repository(repo_dir.path(), PASSWORD), &request, |_, _| true).expect("restore");
+        assert_eq!(
+            outcome.summary.destinations,
+            vec![project.join("real/a.txt")]
+        );
+        assert_eq!(
+            fs::read_to_string(project.join("real/a.txt")).expect("restored"),
+            "from the backup"
+        );
     }
 
     #[test]
