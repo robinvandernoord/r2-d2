@@ -10,14 +10,17 @@ use anyhow::{Context, anyhow, bail};
 use opendal::Operator;
 use rustic_core::repofile::{SnapshotFile, SnapshotId};
 use rustic_core::{
-    BackupOptions, ConfigOptions, KeepOptions, KeyOptions, LimitOption, LocalDestination,
-    LocalSourceFilterOptions, LsOptions, OpenStatus, PathList, PruneOptions, Repository,
-    RepositoryOptions, RestoreOptions, SnapshotGroupCriterion, SnapshotOptions, StringList,
+    BackupOptions, ConfigOptions, FullIndex, IndexedStatus, KeepOptions, KeyOptions, LimitOption,
+    LocalDestination, LocalSourceFilterOptions, LsOptions, OpenStatus, PathList, PruneOptions,
+    Repository, RepositoryOptions, RestoreOptions, SnapshotGroupCriterion, SnapshotOptions,
+    StringList,
 };
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 pub type OpenRepository = Repository<ProgressBar, OpenStatus>;
+/// An opened repository with its complete index in memory.
+type IndexedRepository = Repository<ProgressBar, IndexedStatus<FullIndex, OpenStatus>>;
 
 /// Gitignore-style file that excludes paths from backups, looked up in every backed-up directory.
 pub const IGNORE_FILENAME: &str = ".r2ignore";
@@ -212,12 +215,15 @@ pub fn backup(
         .context("Backup failed")
 }
 
-/// All snapshots in the repository, oldest first.
-pub fn snapshots(repo: ResticRepository) -> anyhow::Result<Vec<SnapshotFile>> {
+/// The snapshots in the repository that match the filter, oldest first.
+pub fn snapshots(
+    repo: ResticRepository,
+    filter: &SnapshotFilter,
+) -> anyhow::Result<Vec<SnapshotFile>> {
     let repo = open_repository(repo)?;
 
     let mut snapshots = repo
-        .get_all_snapshots()
+        .get_matching_snapshots(|snapshot| filter.matches(snapshot))
         .context("Could not list the snapshots")?;
     snapshots.sort_by_key(|snapshot| snapshot.time);
 
@@ -228,6 +234,14 @@ pub fn snapshots(repo: ResticRepository) -> anyhow::Result<Vec<SnapshotFile>> {
 pub struct RestoreRequest {
     /// (Prefix of) a snapshot id, or `latest`.
     pub snapshot: String,
+    /// Which snapshots `latest` chooses from; a snapshot given by id has to match as well.
+    pub filter: SnapshotFilter,
+    /// Restore only this file or directory of the snapshot (restic: `snapshot:path`), an absolute path.
+    /// Below a `target` the contents of a directory go directly into the target.
+    pub subpath: Option<PathBuf>,
+    /// Restore only these files and directories of the snapshot (absolute paths). Below a `target` they keep
+    /// their full path, like a complete restore does.
+    pub includes: Vec<PathBuf>,
     /// Restore below this directory instead of to the original paths.
     pub target: Option<PathBuf>,
     /// Remove files in the destination that are not part of the snapshot.
@@ -241,7 +255,11 @@ pub struct RestoreRequest {
 /// What a restore is going to do (or, for a dry run, would do).
 #[derive(Debug, Clone, Default, Eq, PartialEq)]
 pub struct RestoreSummary {
+    /// The paths in the snapshot that are restored, and for each where it goes (same order).
+    pub sources: Vec<String>,
     pub destinations: Vec<PathBuf>,
+    /// Whether only a part of the snapshot was asked for (`snapshot:path` or includes).
+    pub is_partial: bool,
     /// Files that do not exist yet.
     pub files_new: u64,
     /// Existing files whose content differs from the snapshot; these get overwritten.
@@ -385,6 +403,8 @@ pub struct RestoreOutcome {
 
 /// One part of a snapshot together with the place it has to go to.
 struct RestoreJob {
+    /// Path of this part in the snapshot.
+    source: String,
     node: rustic_core::repofile::Node,
     destination: PathBuf,
     is_file: bool,
@@ -423,6 +443,159 @@ impl Drop for EmptyDir {
     }
 }
 
+/// Find the snapshot to restore: `latest` (among the snapshots the filter accepts) or (the start of) an id.
+fn find_snapshot(
+    repo: &OpenRepository,
+    snapshot_id: &str,
+    filter: &SnapshotFilter,
+) -> anyhow::Result<SnapshotFile> {
+    if snapshot_id != "latest" && !is_snapshot_id(snapshot_id) {
+        bail!("`{snapshot_id}` is not a snapshot id; use (the start of) an id or `latest`.");
+    }
+
+    let snapshot = repo
+        .get_snapshot_from_str(snapshot_id, |snapshot| filter.matches(snapshot))
+        .with_context(|| {
+            if snapshot_id == "latest" && !filter.is_empty() {
+                format!(
+                    "No snapshot found for {} (see `r2-d2 snapshots` for what is available)",
+                    filter.describe()
+                )
+            } else {
+                format!(
+                    "Snapshot `{snapshot_id}` not found (see `r2-d2 snapshots` for what is available)"
+                )
+            }
+        })?;
+
+    // rustic only applies the filter to `latest`; a snapshot that was asked for by id but is not what the
+    // filter describes is more likely a mistake than the intention
+    if !filter.matches(&snapshot) {
+        bail!(
+            "Snapshot `{}` (host `{}`, paths `{}`) does not match {}.",
+            short_id(&snapshot),
+            snapshot.hostname,
+            snapshot.paths,
+            filter.describe()
+        );
+    }
+
+    Ok(snapshot)
+}
+
+/// Split a restore into the parts of the snapshot that are wanted and where each of them goes.
+fn restore_jobs(
+    repo: &IndexedRepository,
+    snapshot: &SnapshotFile,
+    request: &RestoreRequest,
+) -> anyhow::Result<Vec<RestoreJob>> {
+    // a file or directory of the snapshot, by its (absolute) path
+    let part = |path: &Path| -> anyhow::Result<(String, rustic_core::repofile::Node)> {
+        let Some(source) = path.to_str().filter(|_| path.is_absolute()) else {
+            bail!(
+                "`{}` is not an absolute, unicode path in the snapshot.",
+                path.display()
+            );
+        };
+
+        let node = repo
+            .node_from_snapshot_and_path(snapshot, source)
+            .map_err(|_| {
+                anyhow!(
+                    "`{source}` is not part of snapshot {} (which holds: {}).",
+                    short_id(snapshot),
+                    snapshot.paths
+                )
+            })?;
+
+        Ok((source.to_string(), node))
+    };
+
+    // Rustic compares the snapshot against everything below the destination, so "original paths" is done per
+    // backed-up path. Restoring the whole tree to `/` would scan (and with `delete`: empty!) the entire disk.
+    let jobs: Vec<RestoreJob> = if let Some(subpath) = &request.subpath {
+        let (source, node) = part(subpath)?;
+        let is_file = !node.is_dir();
+
+        let destination = match &request.target {
+            None => subpath.clone(),
+            // a single file needs a name below the target; a directory brings its contents
+            Some(target) if is_file => target.join(subpath.file_name().unwrap_or_default()),
+            Some(target) => target.clone(),
+        };
+
+        vec![RestoreJob {
+            source,
+            node,
+            destination,
+            is_file,
+        }]
+    } else if !request.includes.is_empty() {
+        let mut includes = request.includes.clone();
+        includes.sort();
+        includes.dedup();
+        for (position, include) in includes.iter().enumerate() {
+            // sorted, so a parent directory always comes before what is inside it
+            if let Some(parent) = includes[..position]
+                .iter()
+                .find(|earlier| include.starts_with(earlier))
+            {
+                bail!(
+                    "`{}` is already covered by `{}`; include one of the two.",
+                    include.display(),
+                    parent.display()
+                );
+            }
+        }
+
+        includes
+            .iter()
+            .map(|include| {
+                let (source, node) = part(include)?;
+                let is_file = !node.is_dir();
+
+                // below a target: the full path, like a complete restore lays things out
+                let destination = request.target.as_ref().map_or_else(
+                    || include.clone(),
+                    |target| target.join(include.strip_prefix("/").unwrap_or(include)),
+                );
+
+                Ok(RestoreJob {
+                    source,
+                    node,
+                    destination,
+                    is_file,
+                })
+            })
+            .collect::<anyhow::Result<_>>()?
+    } else if let Some(target) = &request.target {
+        vec![RestoreJob {
+            source: "/".to_string(),
+            node: repo.node_from_snapshot_and_path(snapshot, "")?,
+            destination: target.clone(),
+            is_file: false,
+        }]
+    } else {
+        snapshot
+            .paths
+            .iter()
+            .map(|path| {
+                let node = repo.node_from_snapshot_and_path(snapshot, path)?;
+                let is_file = !node.is_dir();
+
+                Ok(RestoreJob {
+                    source: path.clone(),
+                    node,
+                    destination: PathBuf::from(path),
+                    is_file,
+                })
+            })
+            .collect::<anyhow::Result<_>>()?
+    };
+
+    Ok(jobs)
+}
+
 /// Restore a snapshot, either to the original paths or below `request.target`.
 ///
 /// The work is planned first without touching the disk. `confirm` then gets to see the plan and may veto it;
@@ -432,50 +605,19 @@ pub fn restore(
     request: &RestoreRequest,
     confirm: impl FnOnce(&SnapshotFile, &RestoreSummary) -> bool,
 ) -> anyhow::Result<RestoreOutcome> {
-    let snapshot_id = request.snapshot.trim();
-    if snapshot_id.is_empty() || snapshot_id.contains(':') {
-        bail!("`{snapshot_id}` is not a snapshot id; use (the start of) an id or `latest`.");
+    if request.subpath.is_some() && !request.includes.is_empty() {
+        bail!("Use either `snapshot:path` or --include, not both.");
     }
 
     // look up the snapshot before loading the index, so a typo in the id fails fast
     let repo = open_repository(repo)?;
-
-    let snapshot = repo
-        .get_snapshot_from_str(snapshot_id, |_| true)
-        .with_context(|| {
-            format!(
-                "Snapshot `{snapshot_id}` not found (see `r2-d2 snapshots` for what is available)"
-            )
-        })?;
+    let snapshot = find_snapshot(&repo, request.snapshot.trim(), &request.filter)?;
 
     let repo = repo
         .to_indexed()
         .context("Could not read the repository index")?;
 
-    // Rustic compares the snapshot against everything below the destination, so "original paths" is done per
-    // backed-up path. Restoring the whole tree to `/` would scan (and with `delete`: empty!) the entire disk.
-    let jobs: Vec<RestoreJob> = if let Some(target) = &request.target {
-        vec![RestoreJob {
-            node: repo.node_from_snapshot_and_path(&snapshot, "")?,
-            destination: target.clone(),
-            is_file: false,
-        }]
-    } else {
-        snapshot
-            .paths
-            .iter()
-            .map(|path| {
-                let node = repo.node_from_snapshot_and_path(&snapshot, path)?;
-                let is_file = !node.is_dir();
-
-                Ok(RestoreJob {
-                    node,
-                    destination: PathBuf::from(path),
-                    is_file,
-                })
-            })
-            .collect::<anyhow::Result<_>>()?
-    };
+    let jobs = restore_jobs(&repo, &snapshot, request)?;
 
     if jobs.is_empty() {
         bail!("Snapshot `{}` does not contain any paths.", snapshot.id);
@@ -487,7 +629,10 @@ pub fn restore(
     let ls_opts = LsOptions::default().recursive(true);
 
     // 1. plan, without changing anything on disk
-    let mut summary = RestoreSummary::default();
+    let mut summary = RestoreSummary {
+        is_partial: request.subpath.is_some() || !request.includes.is_empty(),
+        ..Default::default()
+    };
     if request.target.is_none() {
         summary.foreign_host = current_hostname()
             .filter(|hostname| *hostname != snapshot.hostname)
@@ -515,6 +660,7 @@ pub fn restore(
             )
             .with_context(|| format!("Could not plan restoring `{}`", job.destination.display()))?;
 
+        summary.sources.push(job.source.clone());
         summary.destinations.push(job.destination.clone());
         // rustic does not count links; one that points elsewhere now is an overwrite like any other
         summary.files_overwritten += changed_symlinks(job, repo.ls(&job.node, &ls_opts)?)?;
@@ -1092,7 +1238,23 @@ pub fn short_id(snapshot: &SnapshotFile) -> String {
 
 /// Make a path absolute without requiring it to exist (restore targets are usually new directories).
 pub fn absolute_path(path: &Path) -> anyhow::Result<PathBuf> {
-    Ok(std::path::absolute(path)?)
+    // collecting the components drops a trailing slash
+    Ok(std::path::absolute(path)?.components().collect())
+}
+
+/// A path the way a snapshot stores it: absolute, with symbolic links resolved as far as the path still
+/// exists (`backup` resolves them too; what is to be restored is often gone from disk).
+pub fn snapshot_path(path: &Path) -> anyhow::Result<PathBuf> {
+    let absolute = absolute_path(path)?;
+
+    for ancestor in absolute.ancestors() {
+        if let (Ok(resolved), Ok(rest)) = (ancestor.canonicalize(), absolute.strip_prefix(ancestor))
+        {
+            return Ok(resolved.join(rest).components().collect());
+        }
+    }
+
+    Ok(absolute)
 }
 
 #[cfg(test)]
@@ -1117,6 +1279,13 @@ mod tests {
 
         repository_from_operator(operator, root.to_string(), password, false)
             .expect("repository can be built")
+    }
+
+    fn all_snapshots(
+        dir: &Path,
+        password: &str,
+    ) -> anyhow::Result<Vec<SnapshotFile>> {
+        snapshots(repository(dir, password), &SnapshotFilter::default())
     }
 
     fn write(
@@ -1240,7 +1409,7 @@ mod tests {
         let err = backup(repository(repo_dir.path(), PASSWORD), &request).expect_err("negation");
         assert!(format!("{err:#}").contains("excludes.txt"), "{err:#}");
         assert_eq!(
-            snapshots(repository(repo_dir.path(), PASSWORD))
+            all_snapshots(repo_dir.path(), PASSWORD)
                 .expect("list")
                 .len(),
             0
@@ -1394,7 +1563,7 @@ mod tests {
     fn uninitialized_repository_is_reported() {
         let repo_dir = tempfile::tempdir().expect("tempdir");
 
-        let err = snapshots(repository(repo_dir.path(), PASSWORD)).expect_err("no repo yet");
+        let err = all_snapshots(repo_dir.path(), PASSWORD).expect_err("no repo yet");
         assert!(err.to_string().contains("r2-d2 init"), "{err}");
 
         let source = source_tree();
@@ -1411,7 +1580,7 @@ mod tests {
         let repo_dir = tempfile::tempdir().expect("tempdir");
         init_repository(repository(repo_dir.path(), PASSWORD)).expect("init");
 
-        let err = snapshots(repository(repo_dir.path(), "wrong")).expect_err("wrong password");
+        let err = all_snapshots(repo_dir.path(), "wrong").expect_err("wrong password");
         assert!(err.to_string().contains("R2_REPO_PASSWORD"), "{err}");
 
         // init on an existing repository checks the password as well
@@ -1448,7 +1617,7 @@ mod tests {
 
         init_repository(repository(repo_dir.path(), PASSWORD)).expect("init");
         assert_eq!(
-            snapshots(repository(repo_dir.path(), PASSWORD))
+            all_snapshots(repo_dir.path(), PASSWORD)
                 .expect("list")
                 .len(),
             0
@@ -1469,7 +1638,7 @@ mod tests {
         assert_eq!(summary.files_new, 5, "only the files that are not excluded");
 
         // list
-        let listed = snapshots(repository(repo_dir.path(), PASSWORD)).expect("list");
+        let listed = all_snapshots(repo_dir.path(), PASSWORD).expect("list");
         assert_eq!(listed.len(), 1);
         assert_eq!(listed[0].id, first.id);
         assert_eq!(short_id(&listed[0]).len(), 8);
@@ -1483,7 +1652,7 @@ mod tests {
         assert_eq!(summary.data_added_files, 0);
         assert_eq!(second.parent, Some(first.id));
         assert_eq!(
-            snapshots(repository(repo_dir.path(), PASSWORD))
+            all_snapshots(repo_dir.path(), PASSWORD)
                 .expect("list")
                 .len(),
             2
@@ -1791,7 +1960,7 @@ mod tests {
 
         assert!(snapshot.summary.expect("summary").files_new > 0);
         assert_eq!(
-            snapshots(repository(repo_dir.path(), PASSWORD))
+            all_snapshots(repo_dir.path(), PASSWORD)
                 .expect("list")
                 .len(),
             0
@@ -1821,7 +1990,7 @@ mod tests {
     }
 
     fn remaining_ids(repo_dir: &Path) -> Vec<SnapshotId> {
-        snapshots(repository(repo_dir, PASSWORD))
+        all_snapshots(repo_dir, PASSWORD)
             .expect("list")
             .iter()
             .map(|snapshot| snapshot.id)
@@ -2388,6 +2557,341 @@ mod tests {
         restic_cli(dir, &["check", "--read-data"]);
     }
 
+    /// A repository with one snapshot of [`source_tree`] (without excludes). Returns the canonical source path.
+    fn repository_with_source_tree(repo_dir: &Path) -> (TempDir, PathBuf) {
+        let source = source_tree();
+        let source_path = source.path().canonicalize().expect("canonical");
+
+        init_repository(repository(repo_dir, PASSWORD)).expect("init");
+        let request = BackupRequest {
+            paths: vec![source_path.clone()],
+            host: Some("testhost".to_string()),
+            ..Default::default()
+        };
+        backup(repository(repo_dir, PASSWORD), &request).expect("backup");
+
+        (source, source_path)
+    }
+
+    #[test]
+    fn a_directory_of_a_snapshot_can_be_restored_on_its_own() {
+        let repo_dir = tempfile::tempdir().expect("tempdir");
+        let scratch = tempfile::tempdir().expect("tempdir");
+        let (_source, source_path) = repository_with_source_tree(repo_dir.path());
+
+        // below a target: the contents of the directory, without the path that led to it
+        let target = scratch.path().join("only-src");
+        let request = RestoreRequest {
+            subpath: Some(source_path.join("src")),
+            ..restore_request(Some(&target))
+        };
+        let outcome =
+            restore(repository(repo_dir.path(), PASSWORD), &request, |_, _| true).expect("restore");
+
+        assert!(outcome.restored && outcome.summary.is_partial);
+        assert_eq!(
+            outcome.summary.sources,
+            vec![source_path.join("src").display().to_string()]
+        );
+        assert_eq!(outcome.summary.destinations, vec![target.clone()]);
+        assert_eq!(outcome.summary.files_new, 3);
+        assert_eq!(
+            files_in(&target),
+            vec!["deep/data.bin", "deep/trace.log", "main.rs"]
+        );
+
+        // a single file below a target keeps its name
+        let target = scratch.path().join("one-file");
+        let request = RestoreRequest {
+            subpath: Some(source_path.join("src/main.rs")),
+            ..restore_request(Some(&target))
+        };
+        let outcome =
+            restore(repository(repo_dir.path(), PASSWORD), &request, |_, _| true).expect("restore");
+        assert_eq!(outcome.summary.files_new, 1);
+        assert_eq!(files_in(&target), vec!["main.rs"]);
+        assert_eq!(
+            fs::read_to_string(target.join("main.rs")).expect("restored"),
+            "fn main() {}"
+        );
+    }
+
+    #[test]
+    fn includes_restore_parts_of_a_snapshot_at_their_full_path() {
+        let repo_dir = tempfile::tempdir().expect("tempdir");
+        let scratch = tempfile::tempdir().expect("tempdir");
+        let (_source, source_path) = repository_with_source_tree(repo_dir.path());
+
+        let target = scratch.path().join("partial");
+        let request = RestoreRequest {
+            includes: vec![source_path.join("build"), source_path.join("readme.md")],
+            ..restore_request(Some(&target))
+        };
+        let outcome =
+            restore(repository(repo_dir.path(), PASSWORD), &request, |_, _| true).expect("restore");
+
+        let restored_root = target.join(source_path.strip_prefix("/").expect("absolute"));
+        assert_eq!(outcome.summary.files_new, 3);
+        assert_eq!(
+            outcome.summary.destinations,
+            vec![restored_root.join("build"), restored_root.join("readme.md")]
+        );
+        assert_eq!(
+            files_in(&target)
+                .iter()
+                .map(|file| Path::new(file)
+                    .strip_prefix(source_path.strip_prefix("/").expect("absolute"))
+                    .expect("full path below the target")
+                    .display()
+                    .to_string())
+                .collect::<Vec<_>>(),
+            vec!["build/cache/blob", "build/output.txt", "readme.md"]
+        );
+
+        // mistakes are reported, and nothing is written for them
+        let refused = |request: RestoreRequest| {
+            restore(repository(repo_dir.path(), PASSWORD), &request, |_, _| {
+                panic!("nothing to confirm")
+            })
+            .expect_err("refused")
+            .to_string()
+        };
+        let elsewhere = scratch.path().join("never");
+
+        let error = refused(RestoreRequest {
+            includes: vec![source_path.join("no/such/file")],
+            ..restore_request(Some(&elsewhere))
+        });
+        assert!(error.contains("is not part of snapshot"), "{error}");
+        assert!(
+            error.contains(&source_path.display().to_string()),
+            "{error}"
+        );
+
+        let error = refused(RestoreRequest {
+            includes: vec![
+                source_path.join("src/deep"),
+                source_path.join("build"),
+                source_path.join("src"),
+            ],
+            ..restore_request(Some(&elsewhere))
+        });
+        assert!(error.contains("is already covered by"), "{error}");
+
+        let error = refused(RestoreRequest {
+            subpath: Some(source_path.join("src")),
+            includes: vec![source_path.join("build")],
+            ..restore_request(Some(&elsewhere))
+        });
+        assert!(error.contains("not both"), "{error}");
+
+        let error = refused(RestoreRequest {
+            subpath: Some(PathBuf::from("relative/path")),
+            ..restore_request(Some(&elsewhere))
+        });
+        assert!(error.contains("is not an absolute"), "{error}");
+
+        assert!(!elsewhere.exists());
+    }
+
+    #[test]
+    fn a_single_file_goes_back_to_where_it_was() {
+        let repo_dir = tempfile::tempdir().expect("tempdir");
+        let (_source, source_path) = repository_with_source_tree(repo_dir.path());
+
+        // two files changed since the backup, one is gone; only one of them is asked back
+        write(&source_path.join("readme.md"), "changed");
+        write(&source_path.join("build/output.txt"), "changed too");
+        fs::remove_file(source_path.join("src/main.rs")).expect("remove");
+
+        let in_place = |path: &str, by_include: bool| {
+            let path = source_path.join(path);
+            let request = RestoreRequest {
+                subpath: (!by_include).then(|| path.clone()),
+                includes: if by_include { vec![path] } else { Vec::new() },
+                ..restore_request(None)
+            };
+            restore(repository(repo_dir.path(), PASSWORD), &request, |_, _| true)
+                .expect("restore")
+                .summary
+        };
+
+        // (the snapshot is from "testhost", so going back to the original paths asks for confirmation)
+        let summary = in_place("readme.md", false);
+        assert_eq!((summary.files_new, summary.files_overwritten), (0, 1));
+        assert_eq!(summary.destinations, vec![source_path.join("readme.md")]);
+
+        let summary = in_place("src/main.rs", true);
+        assert_eq!((summary.files_new, summary.files_overwritten), (1, 0));
+
+        assert_eq!(
+            fs::read_to_string(source_path.join("readme.md")).expect("read"),
+            "hello"
+        );
+        assert_eq!(
+            fs::read_to_string(source_path.join("src/main.rs")).expect("read"),
+            "fn main() {}"
+        );
+        assert_eq!(
+            fs::read_to_string(source_path.join("build/output.txt")).expect("read"),
+            "changed too",
+            "what was not asked for is left alone"
+        );
+
+        // a directory in place, with delete: only that directory is cleaned up
+        write(&source_path.join("src/extra.rs"), "not in the snapshot");
+        write(&source_path.join("extra.txt"), "not in the snapshot either");
+        let request = RestoreRequest {
+            subpath: Some(source_path.join("src")),
+            delete: true,
+            ..restore_request(None)
+        };
+        restore(repository(repo_dir.path(), PASSWORD), &request, |_, _| true).expect("restore");
+        assert!(!source_path.join("src/extra.rs").exists());
+        assert!(source_path.join("extra.txt").exists());
+    }
+
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn filters_decide_what_latest_means() {
+        let repo_dir = tempfile::tempdir().expect("tempdir");
+        let scratch = tempfile::tempdir().expect("tempdir");
+        let project = tempfile::tempdir().expect("tempdir");
+        let other = tempfile::tempdir().expect("tempdir");
+        init_repository(repository(repo_dir.path(), PASSWORD)).expect("init");
+
+        let dir = repo_dir.path();
+        let laptop = backup_on(
+            dir,
+            project.path(),
+            "laptop",
+            "2026-01-01",
+            &["a"],
+            "laptop",
+        );
+        let server = backup_on(
+            dir,
+            project.path(),
+            "server",
+            "2026-01-02",
+            &["b"],
+            "server",
+        );
+        let newest = backup_on(dir, other.path(), "server", "2026-01-03", &["b"], "other");
+        let project_path = project.path().canonicalize().expect("canonical");
+
+        let filter = |host: Option<&str>, path: Option<&Path>, tag: Option<&str>| SnapshotFilter {
+            hosts: host.iter().map(ToString::to_string).collect(),
+            paths: path.iter().map(|path| path.display().to_string()).collect(),
+            tags: tag.iter().map(ToString::to_string).collect(),
+        };
+        let latest = |filter: SnapshotFilter| {
+            let request = RestoreRequest {
+                filter,
+                dry_run: true,
+                ..restore_request(Some(&scratch.path().join("unused")))
+            };
+            restore(repository(dir, PASSWORD), &request, |_, _| true)
+                .map(|outcome| outcome.snapshot.id)
+        };
+
+        assert_eq!(latest(SnapshotFilter::default()).expect("any"), newest.id);
+        assert_eq!(
+            latest(filter(Some("laptop"), None, None)).expect("host"),
+            laptop.id
+        );
+        assert_eq!(
+            latest(filter(Some("server"), None, None)).expect("host"),
+            newest.id
+        );
+        assert_eq!(
+            latest(filter(None, Some(&project_path), None)).expect("path"),
+            server.id
+        );
+        assert_eq!(
+            latest(filter(Some("server"), Some(&project_path), Some("b"))).expect("all"),
+            server.id
+        );
+        assert_eq!(
+            latest(filter(None, None, Some("a"))).expect("tag"),
+            laptop.id
+        );
+
+        let error = latest(filter(Some("desktop"), None, None)).expect_err("no such host");
+        assert!(
+            error
+                .to_string()
+                .contains("No snapshot found for host `desktop`"),
+            "{error}"
+        );
+
+        // a snapshot named by id has to fit the filter as well
+        let by_id = |id: &SnapshotFile, host: &str| {
+            let request = RestoreRequest {
+                snapshot: id.id.to_hex().to_string(),
+                filter: filter(Some(host), None, None),
+                dry_run: true,
+                ..restore_request(Some(&scratch.path().join("unused")))
+            };
+            restore(repository(dir, PASSWORD), &request, |_, _| true)
+        };
+        assert_eq!(
+            by_id(&laptop, "laptop").expect("fits").snapshot.id,
+            laptop.id
+        );
+        let error = by_id(&laptop, "server").expect_err("does not fit");
+        assert!(
+            error.to_string().contains("does not match host `server`"),
+            "{error}"
+        );
+
+        // the same filters for listing
+        let listed = |filter: SnapshotFilter| -> Vec<SnapshotId> {
+            snapshots(repository(dir, PASSWORD), &filter)
+                .expect("list")
+                .iter()
+                .map(|snapshot| snapshot.id)
+                .collect()
+        };
+        assert_eq!(listed(SnapshotFilter::default()).len(), 3);
+        assert_eq!(
+            listed(filter(Some("server"), None, None)),
+            vec![server.id, newest.id]
+        );
+        assert_eq!(
+            listed(filter(None, Some(&project_path), None)),
+            vec![laptop.id, server.id]
+        );
+        assert_eq!(listed(filter(Some("desktop"), None, None)), Vec::new());
+    }
+
+    #[test]
+    fn snapshot_paths_are_absolute_and_resolved() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let real = dir.path().canonicalize().expect("canonical").join("real");
+        fs::create_dir_all(&real).expect("mkdir");
+        std::os::unix::fs::symlink(&real, dir.path().join("link")).expect("symlink");
+
+        // through a link, with a part that does not exist (anymore), and with a trailing slash
+        assert_eq!(
+            snapshot_path(&dir.path().join("link/gone/file.txt")).expect("path"),
+            real.join("gone/file.txt")
+        );
+        assert_eq!(
+            snapshot_path(Path::new(&format!("{}/", real.display()))).expect("path"),
+            real
+        );
+        assert!(
+            snapshot_path(Path::new("relative"))
+                .expect("path")
+                .is_absolute()
+        );
+        assert_eq!(
+            absolute_path(Path::new("/a/b/")).expect("path"),
+            PathBuf::from("/a/b")
+        );
+    }
+
     /// The repository has to stay readable by the real restic. Skipped when restic is not installed.
     #[test]
     fn restic_cli_can_read_the_repository() {
@@ -2466,7 +2970,7 @@ mod tests {
             "--host",
             "restic-host",
         ]);
-        let ours = snapshots(repository(repo_dir.path(), PASSWORD)).expect("list");
+        let ours = all_snapshots(repo_dir.path(), PASSWORD).expect("list");
         assert_eq!(ours.len(), 2);
         assert_eq!(ours[1].hostname, "restic-host");
     }

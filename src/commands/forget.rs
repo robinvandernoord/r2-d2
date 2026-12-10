@@ -4,7 +4,7 @@ use crate::commands::wipe::do_confirm;
 use crate::helpers::run_blocking;
 use crate::r2::{R2D2, Requirements};
 use crate::restic::{
-    self, ForgetPlan, ForgetRequest, KeepPolicy, SnapshotFilter, absolute_path, short_id,
+    self, ForgetPlan, ForgetRequest, KeepPolicy, SnapshotFilter, short_id, snapshot_path,
 };
 use anyhow::bail;
 use std::path::Path;
@@ -17,7 +17,7 @@ impl SnapshotFilterOptions {
         let paths = self
             .paths
             .iter()
-            .map(|path| Ok(absolute_path(Path::new(path))?.display().to_string()))
+            .map(|path| Ok(snapshot_path(Path::new(path))?.display().to_string()))
             .collect::<anyhow::Result<_>>()?;
 
         Ok(SnapshotFilter {

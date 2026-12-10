@@ -168,10 +168,22 @@ pub struct BackupOptions {
 #[clap(about = "Restore a snapshot, by default to the original paths")]
 pub struct RestoreOptions {
     #[arg(
-        help = "Snapshot to restore: (the start of) a snapshot ID, or 'latest'",
-        default_value = "latest"
+        help = "Snapshot to restore: (the start of) a snapshot ID, or 'latest'. Add ':PATH' to restore only that file or directory of it",
+        default_value = "latest",
+        value_name = "SNAPSHOT[:PATH]"
     )]
     pub snapshot: String,
+
+    #[clap(
+        short,
+        long = "include",
+        value_name = "PATH",
+        help = "Restore only this file or directory of the snapshot (can be used multiple times)"
+    )]
+    pub includes: Vec<String>,
+
+    #[clap(flatten)]
+    pub filter: SnapshotFilterOptions,
 
     #[clap(
         short,
@@ -205,6 +217,9 @@ pub struct RestoreOptions {
 pub struct SnapshotsOptions {
     #[clap(long, help = "Print the snapshots as JSON instead of a table")]
     pub json: bool,
+
+    #[clap(flatten)]
+    pub filter: SnapshotFilterOptions,
 }
 
 /// Options that pick the snapshots a command looks at.
@@ -528,12 +543,61 @@ mod tests {
     fn snapshots_has_a_json_flag() {
         assert_eq!(
             parse(&["snapshots"]).cmd,
-            Commands::Snapshots(SnapshotsOptions { json: false })
+            Commands::Snapshots(SnapshotsOptions::default())
         );
         assert_eq!(
             parse(&["snapshots", "--json"]).cmd,
-            Commands::Snapshots(SnapshotsOptions { json: true })
+            Commands::Snapshots(SnapshotsOptions {
+                json: true,
+                ..Default::default()
+            })
         );
+    }
+
+    #[test]
+    fn snapshots_and_restore_take_filters() {
+        let Commands::Snapshots(options) = parse(&[
+            "snapshots",
+            "--host",
+            "laptop",
+            "--host",
+            "server",
+            "--path",
+            ".",
+            "--tag",
+            "a,b",
+        ])
+        .cmd
+        else {
+            panic!("expected snapshots");
+        };
+        assert_eq!(options.filter.hosts, vec!["laptop", "server"]);
+        assert_eq!(options.filter.paths, vec!["."]);
+        assert_eq!(options.filter.tags, vec!["a,b"]);
+
+        let Commands::Restore(options) = parse(&[
+            "restore",
+            "latest:src/main.rs",
+            "--host",
+            "laptop",
+            "--path",
+            "/srv/app",
+        ])
+        .cmd
+        else {
+            panic!("expected restore");
+        };
+        assert_eq!(options.snapshot, "latest:src/main.rs");
+        assert_eq!(options.filter.hosts, vec!["laptop"]);
+        assert_eq!(options.filter.paths, vec!["/srv/app"]);
+
+        let Commands::Restore(options) =
+            parse(&["restore", "--include", "a.txt", "-i", "/etc/app"]).cmd
+        else {
+            panic!("expected restore");
+        };
+        assert_eq!(options.snapshot, "latest");
+        assert_eq!(options.includes, vec!["a.txt", "/etc/app"]);
     }
 
     #[test]
