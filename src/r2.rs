@@ -5,6 +5,7 @@ use crate::config::{config_override, load_configfile};
 use crate::helpers::IntoPythonError;
 use crate::rustic_backends::r2_backend::R2Backend;
 use crate::rustic_progress::ProgressBar;
+use crate::s3_bucket::S3Bucket;
 use anyhow::{Context, anyhow, bail};
 use opendal::Operator;
 use pyo3::PyResult;
@@ -22,6 +23,21 @@ use std::path::{Path, PathBuf};
 use url::Url;
 
 const CLOUDFLARE_API: &str = "https://api.cloudflare.com/client/v4/";
+
+#[cfg(test)]
+thread_local! {
+    /// Lets a test point the Cloudflare API calls of its own thread at a local stand-in server.
+    static CLOUDFLARE_API_OVERRIDE: std::cell::RefCell<Option<String>> = const { std::cell::RefCell::new(None) };
+}
+
+fn cloudflare_api() -> String {
+    #[cfg(test)]
+    if let Some(url) = CLOUDFLARE_API_OVERRIDE.with(|cell| cell.borrow().clone()) {
+        return url;
+    }
+
+    CLOUDFLARE_API.to_string()
+}
 
 /// Empty values (`R2_BUCKET=`) count as missing.
 fn get_from_config(
@@ -50,7 +66,7 @@ pub struct ApiResponse<T> {
 }
 
 impl<T> ApiResponse<T> {
-    fn into_error(self) -> anyhow::Result<T> {
+    pub fn into_error(self) -> anyhow::Result<T> {
         if self.success {
             return self.result.map_or_else(
                 || Err(anyhow!("Expected result data but got None!",)),
@@ -71,7 +87,7 @@ impl<T> ApiResponse<T> {
                         msg.push('\n');
                     }
 
-                    anyhow!("{msg}")
+                    anyhow!("{}", msg.trim_end())
                 }
             },
         ))
@@ -754,6 +770,17 @@ impl R2D2 {
         )
     }
 
+    /// Bucket-level S3 calls (exists, create) with the same endpoint and keys as the opendal backend.
+    pub fn s3_bucket(&self) -> anyhow::Result<S3Bucket> {
+        S3Bucket::new(
+            self.aws_access_key_id.clone().unwrap_or_default(),
+            self.aws_secret_access_key.clone().unwrap_or_default(),
+            self.bucket.clone().unwrap_or_default(),
+            self.endpoint_url.clone(),
+            self.s3_region.as_deref(),
+        )
+    }
+
     pub fn into_opendal_operator(self) -> anyhow::Result<Operator> {
         let backend = self.into_opendal_backend()?;
 
@@ -785,15 +812,12 @@ impl R2D2 {
         endpoint: &str,
     ) -> Option<Url> {
         let mut endpoint = endpoint; // clone
+        let api = cloudflare_api();
         let base = if endpoint.starts_with('/') {
             endpoint = endpoint.strip_prefix("/").unwrap_or(endpoint);
-            Url::parse(CLOUDFLARE_API).ok()?
+            Url::parse(&api).ok()?
         } else {
-            let base_url = format!(
-                "{}/accounts/{}/r2/",
-                CLOUDFLARE_API,
-                self.account_id.as_ref()?
-            );
+            let base_url = format!("{}/accounts/{}/r2/", api, self.account_id.as_ref()?);
             Url::parse(&base_url).ok()?
         };
 
@@ -841,10 +865,32 @@ impl R2D2 {
         self.headers().map(|headers| request.headers(headers))
     }
 
+    /// The R2 jurisdiction this account endpoint belongs to (`https://<account>.eu.r2.cloudflarestorage.com`),
+    /// if any. Buckets in a jurisdiction are invisible to API calls that do not name it.
+    pub fn jurisdiction(&self) -> Option<&'static str> {
+        let host = Url::parse(&self.endpoint_url)
+            .ok()?
+            .host_str()?
+            .to_lowercase();
+        let account_part = host.strip_suffix(R2_BASE_URL)?;
+
+        if account_part.ends_with(".eu.") {
+            Some("eu")
+        } else if account_part.ends_with(".fedramp.") {
+            Some("fedramp")
+        } else {
+            None
+        }
+    }
+
     pub fn headers(&self) -> Option<HeaderMap> {
         let mut headers = HeaderMap::new();
         let bearer = format!("Bearer {}", self.apikey.as_ref()?);
         headers.insert("Authorization", bearer.parse().ok()?);
+
+        if let Some(jurisdiction) = self.jurisdiction() {
+            headers.insert("cf-r2-jurisdiction", jurisdiction.parse().ok()?);
+        }
 
         Some(headers)
     }
@@ -878,14 +924,34 @@ impl R2D2 {
 
     // medium level (api endpoints):
 
+    /// Check the API token.
+    ///
+    /// Cloudflare has two kinds of tokens with each their own verify endpoint: user tokens (created in a
+    /// profile) and account tokens (created in an account). The other kind is simply "invalid" to each
+    /// endpoint, so both are tried.
     pub async fn verify(&self) -> anyhow::Result<ApiResponse<TokenVerifyData>> {
         // start with /user so it doesn't prepend /accounts/<id>/r2:
         let Some(request) = self.request_get("/user/tokens/verify") else {
             bail!("Request for '{}' could not be set up.", "verify");
         };
 
-        request.send_and_parse().await
+        let as_user_token: ApiResponse<TokenVerifyData> = request.send_and_parse().await?;
+        if as_user_token.success {
+            return Ok(as_user_token);
+        }
+
+        // relative to /accounts/<id>/r2/
+        let Some(request) = self.request_get("../tokens/verify") else {
+            return Ok(as_user_token);
+        };
+
+        match request.send_and_parse::<TokenVerifyData>().await {
+            Ok(as_account_token) if as_account_token.success => Ok(as_account_token),
+            // neither worked: the answer for a user token is the one people expect to see
+            _ => Ok(as_user_token),
+        }
     }
+
     pub async fn verify_py(&self) -> PyResult<TokenVerifyData> {
         api_to_python!(self, verify)
     }
@@ -905,18 +971,27 @@ impl R2D2 {
         api_to_python!(self, bucket, bucket)
     }
 
+    /// Ask the Cloudflare API whether the bucket exists.
+    ///
+    /// Only "this bucket does not exist" counts as no. Any other failure (a wrong or too limited API token,
+    /// a wrong account id) says nothing about the bucket and is returned as an error.
     pub async fn bucket_exists(
         &self,
         bucket: Option<String>,
     ) -> anyhow::Result<bool> {
         let info = self.bucket(bucket).await?;
 
-        // returns false if any error matches ERROCODE_BUCKET_NOT_EXIST:
-        Ok(info.errors.is_none_or(|errors| {
-            !errors
+        let not_found = info.errors.as_ref().is_some_and(|errors| {
+            errors
                 .iter()
                 .any(|error| error.code == ERROCODE_BUCKET_NOT_EXIST)
-        }))
+        });
+
+        if not_found && !info.success {
+            return Ok(false);
+        }
+
+        info.into_error().map(|_| true)
     }
 
     pub async fn bucket_domains(
@@ -1439,5 +1514,243 @@ mod tests {
                 ("R2_ENDPOINT", "http://localhost:9000")
             ])
         );
+    }
+
+    // --- Cloudflare API calls, against a stand-in server on localhost -------------------------------
+
+    /// Serve canned HTTP responses (one per connection, in order) and hand back what was requested.
+    async fn fake_api(
+        responses: Vec<(u16, &'static str)>
+    ) -> (String, tokio::task::JoinHandle<Vec<String>>) {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind");
+        let url = format!("http://{}/client/v4/", listener.local_addr().expect("addr"));
+
+        let handle = tokio::spawn(async move {
+            let mut requests = Vec::new();
+
+            for (status, body) in responses {
+                let (mut stream, _) = listener.accept().await.expect("accept");
+                let mut raw = Vec::new();
+                let mut buffer = [0_u8; 4096];
+
+                // read the headers, then as much body as content-length announces
+                let request = loop {
+                    let read = stream.read(&mut buffer).await.expect("read");
+                    raw.extend_from_slice(&buffer[..read]);
+                    let text = String::from_utf8_lossy(&raw).to_string();
+
+                    if let Some((head, body)) = text.split_once("\r\n\r\n") {
+                        let expected = head
+                            .lines()
+                            .find_map(|line| {
+                                let (name, value) = line.split_once(':')?;
+                                name.eq_ignore_ascii_case("content-length")
+                                    .then(|| value.trim().parse::<usize>().ok())?
+                            })
+                            .unwrap_or(0);
+                        if body.len() >= expected {
+                            break text;
+                        }
+                    }
+                    assert!(
+                        read > 0,
+                        "connection closed before the request was complete"
+                    );
+                };
+                requests.push(request);
+
+                let response = format!(
+                    "HTTP/1.1 {status} X\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                stream.write_all(response.as_bytes()).await.expect("write");
+                stream.shutdown().await.ok();
+            }
+
+            requests
+        });
+
+        (url, handle)
+    }
+
+    fn cloudflare_client(api: &str) -> R2D2 {
+        cloudflare_client_with(api, "")
+    }
+
+    fn cloudflare_client_with(
+        api: &str,
+        extra_config: &str,
+    ) -> R2D2 {
+        CLOUDFLARE_API_OVERRIDE.with(|cell| *cell.borrow_mut() = Some(api.to_string()));
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        fs::write(dir.path().join(".r2"), format!("{FULL}{extra_config}")).expect("write");
+        R2D2::from_sources(&sources(&dir), Requirements::ALL).expect("complete")
+    }
+
+    const BUCKET_FOUND: &str = r#"{"success":true,"errors":[],"messages":[],"result":{"name":"bucket","creation_date":"2026-01-01T00:00:00.000Z","location":"WEUR","storage_class":"Standard"}}"#;
+    const BUCKET_NOT_FOUND: &str = r#"{"success":false,"errors":[{"code":10006,"message":"The specified bucket does not exist."}],"messages":[],"result":null}"#;
+    const NOT_AUTHENTICATED: &str =
+        r#"{"success":false,"errors":[{"code":10000,"message":"Authentication error"}]}"#;
+
+    #[tokio::test]
+    async fn bucket_exists_asks_the_cloudflare_api() {
+        let (api, server) = fake_api(vec![(200, BUCKET_FOUND), (404, BUCKET_NOT_FOUND)]).await;
+        let r2 = cloudflare_client(&api);
+
+        assert!(r2.bucket_exists(None).await.expect("exists"));
+        assert!(!r2.bucket_exists(None).await.expect("does not exist"));
+
+        let requests = server.await.expect("server");
+        let request = requests[0].to_lowercase();
+        assert!(
+            request.starts_with("get /client/v4//accounts/account/r2/buckets/bucket http/1.1"),
+            "{request}"
+        );
+        assert!(request.contains("authorization: bearer token"), "{request}");
+        assert!(!request.contains("cf-r2-jurisdiction"), "{request}");
+    }
+
+    #[tokio::test]
+    async fn jurisdiction_endpoints_name_their_jurisdiction() {
+        let (api, server) = fake_api(vec![(404, BUCKET_NOT_FOUND), (200, BUCKET_FOUND)]).await;
+        let r2 = cloudflare_client_with(
+            &api,
+            "R2_ENDPOINT=https://account.eu.r2.cloudflarestorage.com\n",
+        );
+        assert!(r2.is_cloudflare());
+        assert_eq!(r2.jurisdiction(), Some("eu"));
+
+        assert!(!r2.bucket_exists(None).await.expect("does not exist"));
+        r2.create_bucket("bucket", None)
+            .await
+            .and_then(ApiResponse::into_error)
+            .expect("created");
+
+        for request in server.await.expect("server") {
+            let request = request.to_lowercase();
+            assert!(request.contains("cf-r2-jurisdiction: eu"), "{request}");
+        }
+    }
+
+    #[test]
+    fn jurisdiction_is_read_from_the_endpoint() {
+        let jurisdiction = |endpoint: &str| {
+            R2D2Builder::from_map(&env(&[
+                ("R2_ENDPOINT", endpoint),
+                ("R2_BUCKET", "bucket"),
+                ("R2_ACCESS_KEY_ID", "key"),
+                ("R2_SECRET_ACCESS_KEY", "secret"),
+            ]))
+            .build(Requirements::REPOSITORY.without_repo_password())
+            .expect("complete")
+            .jurisdiction()
+        };
+
+        assert_eq!(
+            jurisdiction("https://account.r2.cloudflarestorage.com"),
+            None
+        );
+        assert_eq!(
+            jurisdiction("https://account.eu.r2.cloudflarestorage.com"),
+            Some("eu")
+        );
+        assert_eq!(
+            jurisdiction("https://account.fedramp.r2.cloudflarestorage.com"),
+            Some("fedramp")
+        );
+        assert_eq!(jurisdiction("http://127.0.0.1:9000"), None);
+        assert_eq!(jurisdiction("https://eu.example.com"), None);
+    }
+
+    const TOKEN_INVALID: &str = r#"{"success":false,"errors":[{"code":1000,"message":"Invalid API Token"}],"messages":[],"result":null}"#;
+    const TOKEN_ACTIVE: &str = r#"{"success":true,"errors":[],"messages":[],"result":{"id":"0123456789abcdef","status":"active"}}"#;
+
+    #[tokio::test]
+    async fn account_tokens_are_verified_too() {
+        let (api, server) = fake_api(vec![(401, TOKEN_INVALID), (200, TOKEN_ACTIVE)]).await;
+        let r2 = cloudflare_client(&api);
+
+        let verified = r2
+            .verify()
+            .await
+            .and_then(ApiResponse::into_error)
+            .expect("verified");
+        assert!(verified.ok());
+
+        let requests = server.await.expect("server");
+        assert!(
+            requests[0].starts_with("GET /client/v4/user/tokens/verify HTTP/1.1"),
+            "{}",
+            requests[0]
+        );
+        assert!(
+            requests[1].starts_with("GET /client/v4//accounts/account/tokens/verify HTTP/1.1"),
+            "{}",
+            requests[1]
+        );
+    }
+
+    #[tokio::test]
+    async fn a_token_of_neither_kind_is_invalid() {
+        let (api, server) = fake_api(vec![(401, TOKEN_INVALID), (401, TOKEN_INVALID)]).await;
+        let r2 = cloudflare_client(&api);
+
+        let err = r2
+            .verify()
+            .await
+            .and_then(ApiResponse::into_error)
+            .expect_err("invalid");
+        assert!(err.to_string().contains("Invalid API Token"), "{err}");
+
+        server.await.expect("server");
+    }
+
+    #[tokio::test]
+    async fn a_refused_token_does_not_count_as_an_existing_bucket() {
+        let (api, server) = fake_api(vec![(403, NOT_AUTHENTICATED)]).await;
+        let r2 = cloudflare_client(&api);
+
+        let err = r2.bucket_exists(None).await.expect_err("not a yes or no");
+        assert!(err.to_string().contains("Authentication error"), "{err}");
+
+        server.await.expect("server");
+    }
+
+    #[tokio::test]
+    async fn create_bucket_posts_the_name_to_the_cloudflare_api() {
+        let (api, server) = fake_api(vec![(200, BUCKET_FOUND), (403, NOT_AUTHENTICATED)]).await;
+        let r2 = cloudflare_client(&api);
+
+        let created = r2
+            .create_bucket("bucket", None)
+            .await
+            .and_then(ApiResponse::into_error)
+            .expect("created");
+        assert_eq!(created.name, "bucket");
+
+        let err = r2
+            .create_bucket("bucket", None)
+            .await
+            .and_then(ApiResponse::into_error)
+            .expect_err("refused");
+        assert!(err.to_string().contains("Authentication error"), "{err}");
+
+        let requests = server.await.expect("server");
+        let request = requests[0].to_lowercase();
+        assert!(
+            request.starts_with("post /client/v4//accounts/account/r2/buckets http/1.1"),
+            "{request}"
+        );
+        assert!(request.contains("authorization: bearer token"), "{request}");
+        assert!(
+            request.contains("content-type: application/json"),
+            "{request}"
+        );
+        assert!(request.ends_with(r#"{"name":"bucket"}"#), "{request}");
     }
 }

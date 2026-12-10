@@ -55,7 +55,17 @@ that already contains a repository you have to enter its password, which is chec
   with the non-secret settings (bucket, endpoint, region). Credentials from the environment are never
   written to disk.
 
-On a custom `R2_ENDPOINT` the bucket has to exist already, creating buckets only works on Cloudflare.
+A missing bucket is created in one of two ways:
+
+- On Cloudflare R2, through the Cloudflare API with `R2_API_TOKEN` (the token needs the
+  `Workers R2 Storage: Edit` permission). The S3 keys can stay limited to the objects in the bucket.
+  With a jurisdiction endpoint (`R2_ENDPOINT=https://<account>.eu.r2.cloudflarestorage.com`) the bucket is
+  looked up and created in that jurisdiction.
+- On a custom `R2_ENDPOINT` (any other S3-compatible service), through the S3 API with the S3 keys. When
+  those keys are not allowed to create buckets, init says so and stops; create the bucket yourself (or
+  use other keys) and run it again.
+
+A bucket that already exists is never changed.
 
 ### backup
 
