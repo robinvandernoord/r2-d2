@@ -1,11 +1,12 @@
 use crate::cli::{AuthOptions, Process};
 use crate::helpers::IntoPythonError;
-use crate::r2::R2D2;
+use crate::r2::{R2D2, Requirements};
 use anyhow::bail;
 
 impl Process for AuthOptions {
     async fn process(self) -> anyhow::Result<i32> {
-        let r2d2 = R2D2::guess().to_python_error("env")?;
+        // only the token is checked; the account id is used when it is there (for tokens owned by an account)
+        let r2d2 = R2D2::guess_for(Requirements::API_TOKEN).to_python_error("env")?;
 
         if self.show {
             eprintln!("{:}", &r2d2);

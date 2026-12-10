@@ -26,18 +26,28 @@ Later sources overwrite earlier ones:
    `--config FILE` uses that file instead of these two.
 3. environment variables
 
-| Key                    | Needed for                 | Description                                                       |
-|------------------------|----------------------------|-------------------------------------------------------------------|
-| `R2_ACCOUNT_ID`        | everything on Cloudflare   | Cloudflare account ID, also determines the S3 endpoint            |
-| `R2_API_TOKEN`         | bucket management          | Cloudflare API token (`init`, `overview`, `wipe`, ...)            |
-| `R2_ACCESS_KEY_ID`     | reading and writing data   | S3 credentials of an R2 API token                                 |
-| `R2_SECRET_ACCESS_KEY` | reading and writing data   |                                                                   |
-| `R2_BUCKET`            | reading and writing data   | bucket that holds the restic repository                           |
-| `R2_REPO_PASSWORD`     | everything in the repo     | encrypts the repository; without it the backups can not be read   |
-| `R2_ENDPOINT`          | optional                   | other S3-compatible service instead of R2                         |
-| `R2_REGION`            | optional                   | S3 region, defaults to `auto`                                     |
+| Key                    | Needed for                       | Description                                                     |
+|------------------------|----------------------------------|-----------------------------------------------------------------|
+| `R2_ACCOUNT_ID`        | everything on Cloudflare         | Cloudflare account ID, also determines the S3 endpoint          |
+| `R2_API_TOKEN`         | bucket management                | Cloudflare API token                                            |
+| `R2_ACCESS_KEY_ID`     | reading and writing data         | S3 credentials of an R2 API token                               |
+| `R2_SECRET_ACCESS_KEY` | reading and writing data         |                                                                 |
+| `R2_BUCKET`            | reading and writing data         | bucket that holds the restic repository                         |
+| `R2_REPO_PASSWORD`     | everything in the repository     | encrypts the repository; without it the backups can not be read |
+| `R2_ENDPOINT`          | optional                         | other S3-compatible service instead of R2                       |
+| `R2_REGION`            | optional                         | S3 region, defaults to `auto`                                   |
 
-`backup`, `restore`, `snapshots`, `forget` and `prune` only need the S3 credentials, the bucket and the repository password.
+Every command only asks for what it uses:
+
+| Command                                             | Needs                                                                            |
+|-----------------------------------------------------|----------------------------------------------------------------------------------|
+| `backup`, `restore`, `snapshots`, `forget`, `prune` | S3 keys, bucket, repository password (and account id or endpoint)                |
+| `init`                                              | everything; on a custom `R2_ENDPOINT` no account id or API token                 |
+| `auth`                                              | API token (the account id is used when it is there)                              |
+| `overview`                                          | account id, API token                                                            |
+| `upload`                                            | S3 keys, bucket (with account id and API token it also shows the public URL)     |
+| `wipe`                                              | bucket; S3 keys to empty it, account id and API token to delete it on Cloudflare |
+
 When something is missing, the error lists the missing keys and the places that were searched.
 
 ### init

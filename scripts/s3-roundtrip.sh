@@ -133,5 +133,24 @@ restic check --read-data
 restic restore latest --path "$WORK/project" --target "$WORK/restic-restored" >/dev/null
 diff -r "$WORK/restored" "$WORK/restic-restored"
 
+echo "== upload and wipe only need the S3 keys and the bucket: no repository password, no API token"
+(
+    unset R2_REPO_PASSWORD
+    "$R2D2" upload "$WORK/project/readme.md" >/dev/null 2>&1
+    test "$(uvx -q --from awscli aws --endpoint-url "$R2_ENDPOINT" s3 ls "s3://$BUCKET/readme.md" | wc -l)" = 1
+    if "$R2D2" snapshots >"$WORK/out" 2>&1; then
+        echo "snapshots without a repository password should have failed"
+        exit 1
+    fi
+    grep -q "Missing: R2_REPO_PASSWORD" "$WORK/out"
+    if "$R2D2" overview >"$WORK/out" 2>&1; then
+        echo "overview without Cloudflare API settings should have failed"
+        exit 1
+    fi
+    grep -q "Missing: R2_ACCOUNT_ID, R2_API_TOKEN" "$WORK/out"
+    "$R2D2" wipe --yes >/dev/null 2>&1
+)
+test "$(uvx -q --from awscli aws --endpoint-url "$R2_ENDPOINT" s3 ls "s3://$BUCKET" --recursive | wc -l)" = 0
+
 echo
 echo "All good: r2-d2 and restic agree."

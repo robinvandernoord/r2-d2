@@ -397,8 +397,10 @@ impl ConfigSources {
 /// Which settings a command needs; anything else may be absent.
 #[derive(Debug, Clone, Copy, Eq, PartialEq)]
 pub struct Requirements {
-    /// Cloudflare API access (`R2_ACCOUNT_ID` and `R2_API_TOKEN`)
-    pub api: bool,
+    /// `R2_ACCOUNT_ID`, for Cloudflare API calls about the account (buckets, usage)
+    pub account_id: bool,
+    /// `R2_API_TOKEN`, for any Cloudflare API call
+    pub api_token: bool,
     /// S3 access (`R2_ACCESS_KEY_ID`, `R2_SECRET_ACCESS_KEY` and an endpoint)
     pub s3: bool,
     pub bucket: bool,
@@ -406,8 +408,17 @@ pub struct Requirements {
 }
 
 impl Requirements {
+    pub const NONE: Self = Self {
+        account_id: false,
+        api_token: false,
+        s3: false,
+        bucket: false,
+        repo_password: false,
+    };
+
     pub const ALL: Self = Self {
-        api: true,
+        account_id: true,
+        api_token: true,
         s3: true,
         bucket: true,
         repo_password: true,
@@ -420,12 +431,38 @@ impl Requirements {
         self
     }
 
-    /// Enough to talk to the restic repository in the bucket (backup, restore, snapshots).
+    /// Enough to talk to the restic repository in the bucket (backup, restore, snapshots, forget, prune).
     pub const REPOSITORY: Self = Self {
-        api: false,
         s3: true,
         bucket: true,
         repo_password: true,
+        ..Self::NONE
+    };
+
+    /// Enough to have the API token checked (`auth`). The account id is used when it is there.
+    pub const API_TOKEN: Self = Self {
+        api_token: true,
+        ..Self::NONE
+    };
+
+    /// Enough for Cloudflare API calls about the account (`overview`).
+    pub const API: Self = Self {
+        account_id: true,
+        api_token: true,
+        ..Self::NONE
+    };
+
+    /// Enough for Cloudflare API calls about the configured bucket (its usage).
+    pub const BUCKET_API: Self = Self {
+        bucket: true,
+        ..Self::API
+    };
+
+    /// Enough to read and write objects in the bucket, without a restic repository (`upload`).
+    pub const OBJECTS: Self = Self {
+        s3: true,
+        bucket: true,
+        ..Self::NONE
     };
 }
 
@@ -585,6 +622,14 @@ impl R2D2Builder {
         self.endpoint.is_some()
     }
 
+    /// Whether these settings point at Cloudflare R2 (and not at another S3-compatible service),
+    /// see [`R2D2::is_cloudflare`].
+    pub fn is_cloudflare(&self) -> bool {
+        self.endpoint
+            .as_deref()
+            .is_none_or(|endpoint| endpoint.ends_with(R2_BASE_URL))
+    }
+
     pub const fn has_repo_password(&self) -> bool {
         self.repo_password.is_some()
     }
@@ -614,16 +659,14 @@ impl R2D2Builder {
     ) -> Vec<&'static str> {
         let mut result = Vec::new();
 
-        if requirements.api {
-            if self.account_id.is_none() {
-                result.push("R2_ACCOUNT_ID");
-            }
-            if self.apikey.is_none() {
-                result.push("R2_API_TOKEN");
-            }
+        if requirements.account_id && self.account_id.is_none() {
+            result.push("R2_ACCOUNT_ID");
+        }
+        if requirements.api_token && self.apikey.is_none() {
+            result.push("R2_API_TOKEN");
         }
         if requirements.s3 {
-            if self.account_id.is_none() && self.endpoint.is_none() && !requirements.api {
+            if self.account_id.is_none() && self.endpoint.is_none() && !requirements.account_id {
                 result.push("R2_ACCOUNT_ID (or R2_ENDPOINT)");
             }
             if self.aws_access_key_id.is_none() {
@@ -1183,6 +1226,81 @@ mod tests {
     use super::*;
     use std::fs;
     use tempfile::TempDir;
+
+    #[test]
+    fn helper_commands_only_need_what_they_use() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let load = |pairs: &[(&str, &str)], requirements: Requirements| {
+            let mut sources = sources(&dir);
+            sources.env = env(pairs);
+            R2D2::from_sources(&sources, requirements)
+        };
+        let missing = |pairs: &[(&str, &str)], requirements: Requirements| {
+            R2D2Builder::from_map(&env(pairs)).missing(requirements)
+        };
+
+        // auth: the token alone
+        let r2 = load(&[("R2_API_TOKEN", "token")], Requirements::API_TOKEN).expect("auth");
+        assert!(r2.headers().is_some());
+        assert!(r2.build_url("/user/tokens/verify").is_some());
+        assert!(
+            r2.build_url("../tokens/verify").is_none(),
+            "account tokens can only be verified with an account id"
+        );
+        assert_eq!(missing(&[], Requirements::API_TOKEN), vec!["R2_API_TOKEN"]);
+
+        // overview: account id and token, no S3 keys, bucket or repository password
+        let api = [("R2_ACCOUNT_ID", "account"), ("R2_API_TOKEN", "token")];
+        let r2 = load(&api, Requirements::API).expect("overview");
+        assert!(r2.has_api_access());
+        assert_eq!(
+            missing(&[("R2_API_TOKEN", "token")], Requirements::API),
+            vec!["R2_ACCOUNT_ID"]
+        );
+        assert_eq!(missing(&api, Requirements::BUCKET_API), vec!["R2_BUCKET"]);
+
+        // upload: S3 keys, somewhere to connect to, and a bucket
+        let objects = [
+            ("R2_ENDPOINT", "http://localhost:9000"),
+            ("R2_ACCESS_KEY_ID", "key"),
+            ("R2_SECRET_ACCESS_KEY", "secret"),
+            ("R2_BUCKET", "bucket"),
+        ];
+        let r2 = load(&objects, Requirements::OBJECTS).expect("upload");
+        assert!(!r2.has_api_access());
+        assert_eq!(
+            missing(&[("R2_BUCKET", "bucket")], Requirements::OBJECTS),
+            vec![
+                "R2_ACCOUNT_ID (or R2_ENDPOINT)",
+                "R2_ACCESS_KEY_ID",
+                "R2_SECRET_ACCESS_KEY"
+            ]
+        );
+
+        // none of them wants the repository password, and the error only names what is really missing
+        let err = load(&[], Requirements::API).expect_err("nothing configured");
+        let message = err.to_string();
+        assert!(
+            message.contains("Missing: R2_ACCOUNT_ID, R2_API_TOKEN\n"),
+            "{message}"
+        );
+        assert!(!message.contains("R2_REPO_PASSWORD"), "{message}");
+
+        assert_eq!(missing(&[], Requirements::NONE), Vec::<&str>::new());
+    }
+
+    #[test]
+    fn cloudflare_is_recognized_before_the_config_is_complete() {
+        let settings = |pairs: &[(&str, &str)]| R2D2Builder::from_map(&env(pairs));
+
+        assert!(settings(&[]).is_cloudflare());
+        assert!(settings(&[("R2_ACCOUNT_ID", "account")]).is_cloudflare());
+        assert!(
+            settings(&[("R2_ENDPOINT", "https://account.eu.r2.cloudflarestorage.com")])
+                .is_cloudflare()
+        );
+        assert!(!settings(&[("R2_ENDPOINT", "http://localhost:9000")]).is_cloudflare());
+    }
 
     const FULL: &str = "R2_ACCOUNT_ID=account\nR2_API_TOKEN=token\nR2_ACCESS_KEY_ID=key\nR2_SECRET_ACCESS_KEY=secret\nR2_BUCKET=bucket\nR2_REPO_PASSWORD=password\n";
 

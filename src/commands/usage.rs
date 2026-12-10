@@ -7,7 +7,7 @@ use std::collections::BTreeMap;
 use tabled::Tabled;
 
 use crate::helpers::{UnwrapIntoPythonError, future_pyresult_to_py, sotoi};
-use crate::r2::{R2D2, UsageResultData};
+use crate::r2::{R2D2, Requirements, UsageResultData};
 
 #[pyclass(module = "r2_d2")]
 #[derive(Debug)]
@@ -60,7 +60,7 @@ impl R2Usage {
 
 #[allow(clippy::unused_async)]
 pub async fn usage_async() -> PyResult<R2Usage> {
-    let r2d2 = R2D2::guess().unwrap_or_raise()?;
+    let r2d2 = R2D2::guess_for(Requirements::BUCKET_API).unwrap_or_raise()?;
 
     let usage = r2d2.usage_py(None).await?;
     let usage_py: R2Usage = usage.into();
