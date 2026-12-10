@@ -25,12 +25,22 @@ fn describe_plan(
         "  files: {} new, {} to overwrite, {} already up to date",
         summary.files_new, summary.files_overwritten, summary.files_unchanged
     );
-    if summary.additional > 0 {
+    if summary.additional > 0 && delete {
         println!(
-            "  {} file(s)/dir(s) in the destination are not in the snapshot; these will be {}",
-            summary.additional,
-            if delete { "REMOVED" } else { "left alone" }
+            "  {} file(s)/dir(s) in the destination are not in the snapshot and will be REMOVED.",
+            summary.additional
         );
+        println!(
+            "  That includes everything that was excluded from the backup. List them with --dry-run --verbose."
+        );
+    } else if summary.additional > 0 {
+        println!(
+            "  {} file(s)/dir(s) in the destination are not in the snapshot; these are left alone",
+            summary.additional
+        );
+    }
+    if let Some(host) = &summary.foreign_host {
+        println!("  NOTE: this snapshot was made on another machine ({host}), not on this one.");
     }
     println!("  download: {}", human_bytes(summary.restore_size));
 }
@@ -60,7 +70,7 @@ impl Process for RestoreOptions {
                 // only bother the user when something on disk is about to change or disappear
                 !summary.is_destructive(delete)
                     || do_confirm(
-                        "This overwrites or removes existing files. Continue?",
+                        "This changes files on this machine (see above). Continue?",
                         yes,
                         false,
                     )

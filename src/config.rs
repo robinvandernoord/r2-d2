@@ -129,7 +129,10 @@ impl ConfigLocation {
         }
     }
     fn to_pathbuf(self) -> PathBuf {
-        Path::new(self.label()).resolve().into()
+        // without the leading `./`, so the path reads nicely in messages
+        Path::new(self.label().trim_start_matches("./"))
+            .resolve()
+            .into()
     }
 
     const fn as_clicklack(&self) -> (&str, &str, &str) {
@@ -268,41 +271,103 @@ pub async fn write_env_file(
         fs::create_dir_all(parent).await?;
     }
 
-    fs::write(path, out)
+    write_private(path, out.as_bytes(), is_new_file)
         .await
         .with_context(|| format!("Could not write config file `{}`", path.display()))?;
 
-    // the file holds secrets, so a freshly created one is only readable by its owner
-    #[cfg(unix)]
-    if is_new_file {
-        use std::os::unix::fs::PermissionsExt;
-        fs::set_permissions(path, std::fs::Permissions::from_mode(0o600)).await?;
+    let has_secrets = vars.keys().any(|key| {
+        ["SECRET", "PASSWORD", "TOKEN"]
+            .iter()
+            .any(|word| key.contains(word))
+    });
+    if has_secrets && !is_new_file && is_readable_by_others(path) {
+        eprintln!(
+            "Warning: `{}` now contains credentials but can be read by other users on this machine (consider `chmod 600`).",
+            path.display()
+        );
     }
 
     Ok(())
 }
 
-pub async fn prompt_account_config() -> anyhow::Result<()> {
-    // Choose where to store account config
-    let account_choices = [
-        ConfigLocation::HomeConfigR2,
-        ConfigLocation::HomeR2,
-        ConfigLocation::CwdR2,
-        ConfigLocation::CwdEnv,
-    ];
-    let account_items: Vec<_> = account_choices
-        .iter()
-        .map(ConfigLocation::as_clicklack)
-        .collect();
+/// Write a config file; a new file is created readable by its owner only, since it holds secrets.
+/// The permissions of an existing file are left as they are.
+async fn write_private(
+    path: &Path,
+    content: &[u8],
+    is_new_file: bool,
+) -> std::io::Result<()> {
+    use tokio::io::AsyncWriteExt;
 
-    let selected_account_value =
-        cliclack::Select::new("Where would you like to store your ACCOUNT config?")
-            .items(&account_items)
-            .initial_value(ConfigLocation::HomeConfigR2.value())
-            .interact()?;
+    let mut options = fs::OpenOptions::new();
+    options.write(true).create(true).truncate(true);
 
-    let account_loc = ConfigLocation::from_value(selected_account_value);
-    let account_path = account_loc.to_pathbuf();
+    #[cfg(unix)]
+    if is_new_file {
+        options.mode(0o600);
+    }
+    #[cfg(not(unix))]
+    let _ = is_new_file;
+
+    let mut file = options.open(path).await?;
+    file.write_all(content).await?;
+    file.flush().await
+}
+
+#[cfg(unix)]
+fn is_readable_by_others(path: &Path) -> bool {
+    use std::os::unix::fs::PermissionsExt;
+
+    std::fs::metadata(path).is_ok_and(|metadata| metadata.permissions().mode() & 0o044 != 0)
+}
+
+#[cfg(not(unix))]
+fn is_readable_by_others(_path: &Path) -> bool {
+    false
+}
+
+/// Ask in which config file something should be stored.
+fn prompt_config_location(
+    question: &str,
+    choices: &[ConfigLocation],
+) -> anyhow::Result<PathBuf> {
+    let items: Vec<_> = choices.iter().map(ConfigLocation::as_clicklack).collect();
+
+    let selected = cliclack::select(question)
+        .items(&items)
+        .initial_value(choices[0].value())
+        .interact()?;
+
+    Ok(ConfigLocation::from_value(selected).to_pathbuf())
+}
+
+/// Ask where the bucket-level settings (bucket, access keys, repository password) should live.
+pub fn prompt_bucket_config_location() -> anyhow::Result<PathBuf> {
+    prompt_config_location(
+        "Where would you like to store your BUCKET config?",
+        &[
+            ConfigLocation::CwdR2,
+            ConfigLocation::HomeR2,
+            ConfigLocation::HomeConfigR2,
+            ConfigLocation::CwdEnv,
+        ],
+    )
+}
+
+/// Ask for the account-level settings and store them in `target`, or in a location the user picks.
+pub async fn prompt_account_config(target: Option<&Path>) -> anyhow::Result<()> {
+    let account_path = match target {
+        Some(path) => path.to_path_buf(),
+        None => prompt_config_location(
+            "Where would you like to store your ACCOUNT config?",
+            &[
+                ConfigLocation::HomeConfigR2,
+                ConfigLocation::HomeR2,
+                ConfigLocation::CwdR2,
+                ConfigLocation::CwdEnv,
+            ],
+        )?,
+    };
 
     // Load existing for defaults
     let existing = read_configfile(&account_path).unwrap_or_default();
@@ -358,37 +423,19 @@ pub fn generate_repo_password() -> String {
     rustic_core::Id::random().to_hex().as_str().to_owned()
 }
 
-/// Ask for the bucket-level settings and store them.
+/// Ask for the bucket-level settings and store them in `target`, or in a location the user picks.
 ///
-/// `has_repo_password` tells whether a repository password is already configured somewhere
-/// (another file or the environment), in which case it is not asked for again.
 /// `extra` holds settings to store alongside, e.g. a custom endpoint that so far only lives in the environment.
+/// Returns the file the settings were written to.
 pub async fn prompt_bucket_config(
     cli_bucket: Option<String>,
-    has_repo_password: bool,
     extra: BTreeMap<String, String>,
-) -> anyhow::Result<String> {
-    // Choose where to store bucket config
-    let bucket_choices = [
-        ConfigLocation::CwdR2,
-        ConfigLocation::HomeR2,
-        ConfigLocation::HomeConfigR2,
-        ConfigLocation::CwdEnv,
-    ];
-
-    let bucket_items: Vec<_> = bucket_choices
-        .iter()
-        .map(ConfigLocation::as_clicklack)
-        .collect();
-
-    let selected_bucket_value =
-        cliclack::select("Where would you like to store your BUCKET config?")
-            .items(&bucket_items)
-            .initial_value(ConfigLocation::CwdR2.value())
-            .interact()?;
-
-    let bucket_loc = ConfigLocation::from_value(selected_bucket_value);
-    let bucket_path = bucket_loc.to_pathbuf();
+    target: Option<&Path>,
+) -> anyhow::Result<PathBuf> {
+    let bucket_path = match target {
+        Some(path) => path.to_path_buf(),
+        None => prompt_bucket_config_location()?,
+    };
 
     // Load existing for defaults
     let existing = read_configfile(&bucket_path).unwrap_or_default();
@@ -461,39 +508,13 @@ pub async fn prompt_bucket_config(
         bucket_vars.insert("R2_SECRET_ACCESS_KEY".to_string(), val);
     }
 
-    // Repository password: keep what is there, otherwise ask (or generate)
-    let stored_password = existing
-        .get("R2_REPO_PASSWORD")
-        .is_some_and(|password| !password.is_empty());
-
-    if !stored_password && !has_repo_password {
-        let entered = cliclack::password(
-            "Repository password, used to encrypt your backups (leave empty to generate one):",
-        )
-        .mask('*')
-        .allow_empty()
-        .interact()?;
-
-        let password = if entered.is_empty() {
-            cliclack::log::warning(format!(
-                "Generated a repository password, stored as R2_REPO_PASSWORD in {}. Keep a copy somewhere safe: without it your backups can not be restored.",
-                bucket_loc.label()
-            ))?;
-            generate_repo_password()
-        } else {
-            entered
-        };
-
-        bucket_vars.insert("R2_REPO_PASSWORD".to_string(), password);
-    }
-
     // Bucket last
-    bucket_vars.insert("R2_BUCKET".to_string(), chosen_bucket.clone());
+    bucket_vars.insert("R2_BUCKET".to_string(), chosen_bucket);
 
     // Save once (writer preserves comments and appends new keys; order is enforced by its logic)
     write_env_file(&bucket_path, &bucket_vars).await?;
 
-    Ok(chosen_bucket)
+    Ok(bucket_path)
 }
 
 #[cfg(test)]
@@ -565,6 +586,21 @@ mod tests {
             !text.contains("export "),
             "a .env file gets no export prefix: {text}"
         );
+
+        // an existing file keeps its permissions; only new files are made private
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o640)).expect("chmod");
+            write_env_file(&path, &vars(&[("R2_BUCKET", "newer")]))
+                .await
+                .expect("update");
+            let mode = std::fs::metadata(&path)
+                .expect("metadata")
+                .permissions()
+                .mode();
+            assert_eq!(mode & 0o777, 0o640);
+        }
     }
 
     #[test]

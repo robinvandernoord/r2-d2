@@ -317,6 +317,8 @@ pub struct ConfigSources {
     pub project: Vec<PathBuf>,
     /// Set by `--config`; replaces the project files.
     pub explicit: Option<PathBuf>,
+    /// Normally a `--config` file has to exist; `init` may still have to create it.
+    pub allow_missing_explicit: bool,
     /// `R2_*` environment variables; these override every file.
     pub env: BTreeMap<String, String>,
 }
@@ -335,6 +337,7 @@ impl ConfigSources {
             global: vec![resolve("~/.config/.r2"), resolve("~/.r2")],
             project: vec![resolve(".r2"), resolve(".env")],
             explicit: config_override(),
+            allow_missing_explicit: false,
             env,
         }
     }
@@ -393,6 +396,13 @@ impl Requirements {
         bucket: true,
         repo_password: true,
     };
+
+    /// The same, minus the repository password (`init` asks for that one last).
+    #[must_use]
+    pub const fn without_repo_password(mut self) -> Self {
+        self.repo_password = false;
+        self
+    }
 
     /// Enough to talk to the restic repository in the bucket (backup, restore, snapshots).
     pub const REPOSITORY: Self = Self {
@@ -520,7 +530,7 @@ impl R2D2Builder {
         }
 
         if let Some(explicit) = &sources.explicit {
-            if !explicit.is_file() {
+            if !explicit.is_file() && !sources.allow_missing_explicit {
                 bail!(
                     "Config file `{}` (--config) does not exist.",
                     explicit.display()
@@ -859,6 +869,13 @@ impl R2D2 {
         self.bucket = bucket;
     }
 
+    pub fn set_repo_password(
+        &mut self,
+        password: String,
+    ) {
+        self.repo_password = Some(password);
+    }
+
     // medium level (api endpoints):
 
     pub async fn verify(&self) -> anyhow::Result<ApiResponse<TokenVerifyData>> {
@@ -1103,6 +1120,7 @@ mod tests {
             ],
             project: vec![dir.path().join(".r2"), dir.path().join(".env")],
             explicit: None,
+            allow_missing_explicit: false,
             env: BTreeMap::new(),
         }
     }
@@ -1213,6 +1231,59 @@ mod tests {
         let err = R2D2::from_sources(&sources, Requirements::ALL).expect_err("missing file");
         assert!(err.to_string().contains("nope.r2"), "{err}");
         assert!(err.to_string().contains("does not exist"), "{err}");
+    }
+
+    #[test]
+    fn init_may_point_at_a_config_file_that_does_not_exist_yet() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        fs::write(dir.path().join("global.r2"), FULL).expect("write");
+
+        let mut sources = sources(&dir);
+        sources.explicit = Some(dir.path().join("new.r2"));
+        sources.allow_missing_explicit = true;
+
+        let r2 = R2D2::from_sources(&sources, Requirements::ALL).expect("global config is enough");
+        assert_eq!(r2.bucket.as_deref(), Some("bucket"));
+    }
+
+    #[test]
+    fn repository_password_can_be_left_for_later() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        fs::write(
+            dir.path().join(".r2"),
+            FULL.replace("R2_REPO_PASSWORD=password\n", ""),
+        )
+        .expect("write");
+
+        let err = R2D2::from_sources(&sources(&dir), Requirements::ALL).expect_err("no password");
+        assert!(
+            err.to_string().contains("Missing: R2_REPO_PASSWORD\n"),
+            "{err}"
+        );
+
+        let mut r2 = R2D2::from_sources(&sources(&dir), Requirements::ALL.without_repo_password())
+            .expect("fine without");
+        assert!(
+            r2.clone().into_rustic().is_err(),
+            "no repository access without a password"
+        );
+
+        r2.set_repo_password("later".to_string());
+        assert!(r2.into_rustic().is_ok());
+    }
+
+    #[test]
+    fn debug_output_contains_no_credentials() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        fs::write(dir.path().join(".r2"), FULL).expect("write");
+
+        let r2 = R2D2::from_sources(&sources(&dir), Requirements::ALL).expect("complete");
+        let debug = format!("{r2:?}");
+
+        assert!(debug.contains("bucket"), "{debug}");
+        for secret in ["token", "secret", "password"] {
+            assert!(!debug.contains(secret), "{debug}");
+        }
     }
 
     #[test]
