@@ -66,10 +66,15 @@ impl Process for SnapshotsOptions {
     async fn process(self) -> anyhow::Result<i32> {
         let r2 = R2D2::guess_for(Requirements::REPOSITORY)?;
 
-        let snapshots = run_blocking(move || restic::snapshots(r2.into_rustic()?)).await?;
+        let filter = self.filter.into_filter()?;
+        let filter_description = filter.describe();
+
+        let snapshots = run_blocking(move || restic::snapshots(r2.into_rustic()?, &filter)).await?;
 
         if self.json {
             println!("{}", snapshots_json(&snapshots)?);
+        } else if snapshots.is_empty() && !filter_description.is_empty() {
+            println!("No snapshots found for {filter_description}.");
         } else if snapshots.is_empty() {
             println!("No snapshots yet. Create one with `r2-d2 backup`.");
         } else {

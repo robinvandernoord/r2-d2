@@ -90,20 +90,45 @@ that was collected earlier.
 ### snapshots
 
 ```bash
-r2-d2 snapshots [--json]
+r2-d2 snapshots [--json] [--host HOST]... [--path PATH]... [--tag TAG[,TAG]]...
 ```
 
 Shows ID, time, host, tags, paths, number of files and size. `--json` prints the full snapshot records
 on stdout (progress goes to stderr).
 
+The filters are the same for `snapshots`, `restore` and `forget`:
+
+- `--host HOST`: snapshots made on that host; given more than once, any of them
+- `--path PATH`: snapshots that were made of exactly that path (`--path .` for the current directory);
+  given more than once, snapshots that contain all of them
+- `--tag TAG[,TAG]`: snapshots with all of these tags; given more than once, any of the lists
+
 ### restore
 
 ```bash
-r2-d2 restore [SNAPSHOT] [--target DIR] [--dry-run] [--delete] [--verify-existing] [--yes]
+r2-d2 restore [SNAPSHOT[:PATH]] [--include PATH]... [--host HOST] [--path PATH] [--tag TAG]
+              [--target DIR] [--dry-run] [--delete] [--verify-existing] [--yes]
 ```
 
 `SNAPSHOT` is (the start of) a snapshot ID or `latest` (the default). Without `--target` the files go back to
 their original paths; with `--target` the original directory structure is recreated below that directory.
+
+`latest` is the newest snapshot in the repository, whatever machine or directory it came from. With
+`--host`, `--path` and `--tag` (see `snapshots`) it is the newest snapshot that matches:
+`r2-d2 restore --path . --host "$(hostname)"` restores the last backup of this directory from this machine.
+A snapshot given by ID has to match the filters too, otherwise the restore is refused.
+
+To restore only a part of a snapshot, name it in one of two ways. Paths are the absolute paths stored in the
+snapshot; a relative path is taken from the current directory.
+
+- `SNAPSHOT:PATH` restores that one file or directory. Without `--target` it goes back to where it was
+  (`r2-d2 restore latest:src/main.rs`). With `--target` a directory puts its contents directly into the
+  target, and a file ends up there under its own name, like restic's `snapshot:path`.
+- `--include PATH` (more than once if needed) restores those files and directories and nothing else. With
+  `--target` they keep their full path below the target, like a complete restore. These are paths, not
+  patterns.
+
+`--delete` only looks inside the directories that are restored.
 
 Files that already match the snapshot are skipped. Before existing files are overwritten (or removed, with
 `--delete`) the plan is shown and you are asked to confirm; `--yes` skips the question and `--dry-run` only

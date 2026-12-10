@@ -2,7 +2,7 @@ use crate::cli::{Process, RestoreOptions};
 use crate::commands::wipe::do_confirm;
 use crate::helpers::{human_bytes, run_blocking};
 use crate::r2::{R2D2, Requirements};
-use crate::restic::{self, RestoreRequest, RestoreSummary, absolute_path, short_id};
+use crate::restic::{self, RestoreRequest, RestoreSummary, absolute_path, short_id, snapshot_path};
 use anyhow::bail;
 use rustic_core::repofile::SnapshotFile;
 use std::path::Path;
@@ -18,8 +18,12 @@ fn describe_plan(
         snapshot.time.format("%Y-%m-%d %H:%M:%S"),
         snapshot.hostname
     );
-    for destination in &summary.destinations {
-        println!("  to: {}", destination.display());
+    for (source, destination) in summary.sources.iter().zip(&summary.destinations) {
+        if summary.is_partial {
+            println!("  only: {source}\n    to: {}", destination.display());
+        } else {
+            println!("  to: {}", destination.display());
+        }
     }
     println!(
         "  files: {} new, {} to overwrite, {} already up to date",
@@ -49,8 +53,26 @@ impl Process for RestoreOptions {
     async fn process(self) -> anyhow::Result<i32> {
         let r2 = R2D2::guess_for(Requirements::REPOSITORY)?;
 
+        // restic's `snapshot:path`; a relative path is taken from the current directory, since snapshots hold
+        // absolute paths
+        let (snapshot, subpath) = match self.snapshot.split_once(':') {
+            Some((_, "")) => bail!(
+                "`{}` names no path after the `:`; leave the `:` out to restore everything.",
+                self.snapshot
+            ),
+            Some((snapshot, path)) => (snapshot.to_string(), Some(snapshot_path(Path::new(path))?)),
+            None => (self.snapshot, None),
+        };
+
         let request = RestoreRequest {
-            snapshot: self.snapshot,
+            snapshot,
+            filter: self.filter.into_filter()?,
+            subpath,
+            includes: self
+                .includes
+                .iter()
+                .map(|path| snapshot_path(Path::new(path)))
+                .collect::<anyhow::Result<_>>()?,
             target: self
                 .target
                 .as_deref()
