@@ -5,8 +5,9 @@ use crate::config::{
     prompt_bucket_config_location, write_env_file,
 };
 use crate::helpers::run_blocking;
-use crate::r2::{ConfigSources, R2D2, R2D2Builder, Requirements};
+use crate::r2::{ApiResponse, ConfigSources, R2D2, R2D2Builder, Requirements};
 use crate::restic::{init_repository, is_initialized, open_repository};
+use crate::s3_bucket::BucketState;
 use anyhow::{Context, anyhow, bail};
 use reqwest::header::{HeaderMap, HeaderName, HeaderValue};
 use serde::Serialize;
@@ -116,29 +117,32 @@ pub fn prompt_bucket_name(default: Option<&str>) -> anyhow::Result<String> {
     Ok(value)
 }
 
-/// Make sure the bucket is there: create it on Cloudflare if needed (and allowed),
-/// for other S3-compatible services just verify that it can be reached.
-async fn ensure_bucket_ready(
-    r2: &R2D2,
+/// A missing bucket is created when the user agrees: `--no` always wins, `--yes` and `--no-interaction`
+/// mean yes (creating things is what init is for), otherwise ask.
+fn may_create_bucket(
+    bucket: &str,
     options: &InitOptions,
-) -> anyhow::Result<()> {
-    let bucket = r2.bucket_or(&None)?;
+) -> bool {
+    !options.no
+        && (options.no_interaction
+            || do_confirm_with_initial(
+                format!("Bucket `{bucket}` not found. Create it now?"),
+                options.yes,
+                false,
+                true,
+            ))
+}
 
-    if !r2.is_cloudflare() {
-        // creating buckets goes through the Cloudflare API, which other providers do not have
-        return r2
-            .clone()
-            .into_opendal_operator()?
-            .check()
-            .await
-            .with_context(|| {
-                format!(
-                    "Bucket `{bucket}` could not be accessed. On a custom `R2_ENDPOINT` the bucket has to exist already."
-                )
-            });
-    }
-
-    validate_bucket_name(&bucket)
+/// Cloudflare R2: buckets are looked up and created through the Cloudflare API. The API token is made for
+/// that, while the S3 keys are usually limited to the objects in a bucket and may not create one.
+///
+/// Returns whether the bucket had to be created.
+async fn ensure_cloudflare_bucket(
+    r2: &R2D2,
+    bucket: &str,
+    options: &InitOptions,
+) -> anyhow::Result<bool> {
+    validate_bucket_name(&bucket.to_string())
         .map_err(|msg| anyhow!("Invalid bucket name `{bucket}`: {msg}"))?;
 
     if !r2.has_api_access() {
@@ -150,29 +154,77 @@ async fn ensure_bucket_ready(
     if r2
         .bucket_exists(None)
         .await
-        .context("Could not check whether the bucket exists")?
+        .with_context(|| format!("Could not check whether bucket `{bucket}` exists (is `R2_API_TOKEN` valid, and allowed to manage R2 buckets of this account?)"))?
     {
-        return Ok(());
+        return Ok(false);
     }
 
-    // `--no` always wins; without prompts a missing bucket is simply created (that is what init is for)
-    let create = !options.no
-        && (options.no_interaction
-            || do_confirm_with_initial(
-                format!("Bucket `{bucket}` not found. Create it now?"),
-                options.yes,
-                false,
-                true,
-            ));
-
-    if !create {
+    if !may_create_bucket(bucket, options) {
         bail!("Bucket `{bucket}` does not exist, so there is nothing to initialize.");
     }
 
-    r2.create_bucket_py(&bucket, None)
+    r2.create_bucket(bucket, None)
         .await
-        .with_context(|| format!("Could not create bucket `{bucket}`"))?;
-    println!("Bucket `{bucket}` created.");
+        .and_then(ApiResponse::into_error)
+        .with_context(|| format!("Could not create bucket `{bucket}` (the `R2_API_TOKEN` needs the `Workers R2 Storage: Edit` permission)"))?;
+
+    Ok(true)
+}
+
+/// Any other S3-compatible service: look the bucket up and create it through the S3 API itself,
+/// with the S3 keys.
+///
+/// Returns whether the bucket had to be created.
+async fn ensure_s3_bucket(
+    r2: &R2D2,
+    bucket: &str,
+    options: &InitOptions,
+) -> anyhow::Result<bool> {
+    let s3 = r2.s3_bucket()?;
+
+    let created = match s3.state().await? {
+        BucketState::Exists => false,
+        BucketState::Forbidden => bail!(
+            "Access to bucket `{bucket}` was denied. Check `R2_ACCESS_KEY_ID` and `R2_SECRET_ACCESS_KEY`; if those are right, the keys have no access to this bucket or the name belongs to someone else."
+        ),
+        BucketState::Missing => {
+            if !may_create_bucket(bucket, options) {
+                bail!("Bucket `{bucket}` does not exist, so there is nothing to initialize.");
+            }
+
+            s3.create()
+                .await
+                .with_context(|| format!("Could not create bucket `{bucket}`"))?;
+            true
+        },
+    };
+
+    // the bucket is there; make sure these keys can also work in it before a repository is set up
+    r2.clone()
+        .into_opendal_operator()?
+        .check()
+        .await
+        .with_context(|| format!("Bucket `{bucket}` exists, but could not be accessed"))?;
+
+    Ok(created)
+}
+
+/// Make sure the bucket is there, creating it when it is missing (and that is allowed).
+async fn ensure_bucket_ready(
+    r2: &R2D2,
+    options: &InitOptions,
+) -> anyhow::Result<()> {
+    let bucket = r2.bucket_or(&None)?;
+
+    let created = if r2.is_cloudflare() {
+        ensure_cloudflare_bucket(r2, &bucket, options).await?
+    } else {
+        ensure_s3_bucket(r2, &bucket, options).await?
+    };
+
+    if created {
+        println!("Bucket `{bucket}` created.");
+    }
 
     Ok(())
 }
@@ -399,5 +451,166 @@ impl Process for InitOptions {
         }
 
         Ok(0)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::s3_bucket::tests::TestServer;
+
+    // Against a throwaway S3 server: ignored by default, `scripts/s3-bucket-creation.sh` runs them.
+
+    fn client(
+        server: &TestServer,
+        key_id: &str,
+        secret: &str,
+        bucket: &str,
+    ) -> R2D2 {
+        let config = BTreeMap::from(
+            [
+                ("R2_ENDPOINT", server.endpoint.as_str()),
+                ("R2_REGION", server.region.as_str()),
+                ("R2_ACCESS_KEY_ID", key_id),
+                ("R2_SECRET_ACCESS_KEY", secret),
+                ("R2_BUCKET", bucket),
+            ]
+            .map(|(key, value)| (key.to_string(), value.to_string())),
+        );
+
+        R2D2Builder::from_map(&config)
+            .build(Requirements::REPOSITORY.without_repo_password())
+            .expect("complete")
+    }
+
+    fn admin(
+        server: &TestServer,
+        bucket: &str,
+    ) -> R2D2 {
+        client(server, &server.key_id, &server.secret, bucket)
+    }
+
+    const fn unattended() -> InitOptions {
+        InitOptions {
+            yes: false,
+            no: false,
+            bucket: None,
+            no_interaction: true,
+        }
+    }
+
+    async fn state(r2: &R2D2) -> BucketState {
+        r2.s3_bucket()
+            .expect("bucket")
+            .state()
+            .await
+            .expect("state")
+    }
+
+    #[tokio::test]
+    #[ignore = "needs a local S3 server, see scripts/s3-bucket-creation.sh"]
+    async fn missing_bucket_is_created_and_an_existing_one_is_left_alone() {
+        let server = TestServer::from_env();
+        let name = TestServer::unique_name("r2d2-init");
+        let r2 = admin(&server, &name);
+        assert_eq!(state(&r2).await, BucketState::Missing);
+
+        // missing: created
+        assert!(
+            ensure_s3_bucket(&r2, &name, &unattended())
+                .await
+                .expect("created")
+        );
+        assert_eq!(state(&r2).await, BucketState::Exists);
+
+        // something in the bucket, to see that a second run does not touch it
+        let operator = r2.clone().into_opendal_operator().expect("operator");
+        operator.write("keep.txt", "keep me").await.expect("write");
+
+        // exists: nothing to do, also when creating is not allowed
+        assert!(
+            !ensure_s3_bucket(&r2, &name, &unattended())
+                .await
+                .expect("no-op")
+        );
+        let refuse = InitOptions {
+            no: true,
+            ..unattended()
+        };
+        assert!(!ensure_s3_bucket(&r2, &name, &refuse).await.expect("no-op"));
+
+        let kept = operator.read("keep.txt").await.expect("read").to_vec();
+        assert_eq!(kept, b"keep me");
+    }
+
+    #[tokio::test]
+    #[ignore = "needs a local S3 server, see scripts/s3-bucket-creation.sh"]
+    async fn missing_bucket_is_not_created_after_a_no() {
+        let server = TestServer::from_env();
+        let name = TestServer::unique_name("r2d2-init-no");
+        let r2 = admin(&server, &name);
+
+        let refuse = InitOptions {
+            no: true,
+            ..unattended()
+        };
+        let error = ensure_s3_bucket(&r2, &name, &refuse)
+            .await
+            .expect_err("refused");
+
+        assert!(error.to_string().contains("does not exist"), "{error}");
+        assert_eq!(state(&r2).await, BucketState::Missing);
+    }
+
+    #[tokio::test]
+    #[ignore = "needs a local S3 server, see scripts/s3-bucket-creation.sh"]
+    async fn keys_that_may_not_create_buckets_get_a_clear_error() {
+        let server = TestServer::from_env();
+        let name = TestServer::unique_name("r2d2-init-denied");
+        let limited = client(
+            &server,
+            &server.limited_key_id,
+            &server.limited_secret,
+            &name,
+        );
+
+        let error = ensure_s3_bucket(&limited, &name, &unattended())
+            .await
+            .expect_err("not allowed");
+        let error = format!("{error:#}");
+
+        assert!(
+            error.contains(&format!("Could not create bucket `{name}`")),
+            "{error}"
+        );
+        assert!(error.contains("not allowed to create buckets"), "{error}");
+        assert_eq!(state(&admin(&server, &name)).await, BucketState::Missing);
+
+        // once somebody with more rights made the bucket, the same keys are fine
+        admin(&server, &name)
+            .s3_bucket()
+            .expect("bucket")
+            .create()
+            .await
+            .expect("create");
+        assert!(
+            !ensure_s3_bucket(&limited, &name, &unattended())
+                .await
+                .expect("no-op")
+        );
+    }
+
+    #[tokio::test]
+    #[ignore = "needs a local S3 server, see scripts/s3-bucket-creation.sh"]
+    async fn wrong_keys_are_reported_as_denied_access() {
+        let server = TestServer::from_env();
+        let name = TestServer::unique_name("r2d2-init-keys");
+        let stranger = client(&server, "nobody", "nothing-nothing", &name);
+
+        let error = ensure_s3_bucket(&stranger, &name, &unattended())
+            .await
+            .expect_err("wrong keys");
+
+        assert!(error.to_string().contains("was denied"), "{error}");
     }
 }
