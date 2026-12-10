@@ -10,7 +10,8 @@ use rustic_core::{
     ErrorKind, FileType, Id, ReadBackend, RepositoryBackends, RusticError, RusticResult,
     WriteBackend,
 };
-use std::sync::Arc;
+use std::future::Future;
+use std::sync::{Arc, OnceLock};
 use tokio::runtime::Handle;
 use tokio::runtime::Runtime;
 use tokio::task;
@@ -25,6 +26,21 @@ pub struct R2Backend {
     // bucket: String,
     operator: Operator,
     endpoint_url: String,
+    /// Runtime that drives the async opendal calls.
+    /// Rustic calls the backend from its own (non-tokio) worker threads, so the handle is captured up front.
+    runtime: Handle,
+}
+
+/// Shared runtime for when the backend is created outside of tokio (e.g. plain unit tests).
+fn fallback_runtime() -> anyhow::Result<Handle> {
+    static RUNTIME: OnceLock<Runtime> = OnceLock::new();
+
+    if let Some(runtime) = RUNTIME.get() {
+        return Ok(runtime.handle().clone());
+    }
+
+    let runtime = Runtime::new()?;
+    Ok(RUNTIME.get_or_init(|| runtime).handle().clone())
 }
 
 impl R2Backend {
@@ -65,14 +81,32 @@ impl R2Backend {
 
         let async_op: Operator = Operator::new(builder)?.finish();
 
+        Self::from_operator(async_op, endpoint_url)
+    }
+
+    /// Wrap any opendal operator (S3, but also e.g. a local filesystem) as a restic backend.
+    pub fn from_operator(
+        operator: Operator,
+        location: String,
+    ) -> anyhow::Result<Self> {
+        let runtime = Handle::try_current().or_else(|_| fallback_runtime())?;
+
         Ok(Self {
-            // account_id,
-            // key_id,
-            // secret,
-            // bucket,
-            operator: async_op,
-            endpoint_url,
+            operator,
+            endpoint_url: location,
+            runtime,
         })
+    }
+
+    /// Run a future to completion from sync code, whether or not the current thread belongs to tokio.
+    fn block_on<F: Future>(
+        &self,
+        future: F,
+    ) -> F::Output {
+        match Handle::try_current() {
+            Ok(handle) => task::block_in_place(|| handle.block_on(future)),
+            Err(_) => self.runtime.block_on(future),
+        }
     }
 
     pub fn into_operator(self) -> Operator {
@@ -270,25 +304,6 @@ impl R2Backend {
     }
 }
 
-/// Use tokio to run async code, either in an existing context or a new runtime
-macro_rules! block_on_in_place {
-    ($expr:expr) => {{
-        match Handle::try_current() {
-            Ok(handle) => task::block_in_place(|| handle.block_on(async { $expr })),
-            Err(_) => {
-                let runtime = Runtime::new().map_err(|err| {
-                    RusticError::with_source(
-                        ErrorKind::Internal,
-                        "Failed to create Tokio runtime",
-                        err,
-                    )
-                })?;
-                runtime.block_on(async { $expr })
-            },
-        }
-    }};
-}
-
 impl ReadBackend for R2Backend {
     fn location(&self) -> String {
         self.endpoint_url.to_owned()
@@ -300,7 +315,7 @@ impl ReadBackend for R2Backend {
         &self,
         tpe: FileType,
     ) -> RusticResult<Vec<(Id, u32)>> {
-        block_on_in_place!(self.list_with_size_async(tpe).await)
+        self.block_on(self.list_with_size_async(tpe))
     }
 
     fn read_full(
@@ -308,7 +323,7 @@ impl ReadBackend for R2Backend {
         tpe: FileType,
         id: &Id,
     ) -> RusticResult<Bytes> {
-        block_on_in_place!(self.read_full_async(tpe, id).await)
+        self.block_on(self.read_full_async(tpe, id))
     }
 
     fn read_partial(
@@ -319,10 +334,7 @@ impl ReadBackend for R2Backend {
         offset: u32,
         length: u32,
     ) -> RusticResult<Bytes> {
-        block_on_in_place!(
-            self.read_partial_async(tpe, id, cacheable, offset, length)
-                .await
-        )
+        self.block_on(self.read_partial_async(tpe, id, cacheable, offset, length))
     }
 }
 
@@ -334,18 +346,7 @@ impl WriteBackend for R2Backend {
         cacheable: bool,
         buf: Bytes,
     ) -> RusticResult<()> {
-        // eprintln!("uploading {id}");
-        block_on_in_place!(self.write_bytes_async(tpe, id, cacheable, buf).await)
-
-        // match Handle::try_current() {
-        //     Ok(handle) => tokio::task::block_in_place(|| {
-        //         handle.block_on(async { self.write_bytes_async(tpe, id, cacheable, buf).await })
-        //     }),
-        //     Err(_) => {
-        //         let rt = tokio::runtime::Runtime::new().expect("no tokio :("); // Create a Tokio runtime if needed
-        //         rt.block_on(async { self.write_bytes_async(tpe, id, cacheable, buf).await })
-        //     },
-        // }
+        self.block_on(self.write_bytes_async(tpe, id, cacheable, buf))
     }
 
     fn remove(
@@ -354,6 +355,6 @@ impl WriteBackend for R2Backend {
         id: &Id,
         cacheable: bool,
     ) -> RusticResult<()> {
-        block_on_in_place!(self.remove_async(tpe, id, cacheable).await)
+        self.block_on(self.remove_async(tpe, id, cacheable))
     }
 }
