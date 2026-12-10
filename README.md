@@ -164,6 +164,12 @@ snapshot; a relative path is taken from the current directory.
   `--target` they keep their full path below the target, like a complete restore. These are paths, not
   patterns.
 
+Only what the snapshot backed up can go back to where it was: a directory above it (`latest:/home`, or `/`)
+is refused without `--target`, because the restore would treat everything in that directory as part of the
+backup. Symbolic links inside a snapshot are taken as they were stored: `latest:project/link` restores the
+link itself, not what it points to now. Only a link that leads to a backed-up directory is followed, the
+same way `backup` follows it.
+
 `--delete` only looks inside the directories that are restored.
 
 Files that already match the snapshot are skipped. Before existing files are overwritten (or removed, with
@@ -207,7 +213,9 @@ to confirm; `--yes` skips the question (needed in scripts: without a terminal th
 `--dry-run` only shows the plan. A policy that would remove every snapshot of a group is refused.
 
 Forgetting a snapshot removes only the snapshot itself. The data stays in the bucket until a prune:
-`--prune` does that right away, and takes the same options as `r2-d2 prune`.
+`--prune` does that right away, and takes the same options as `r2-d2 prune`. With `--prune` the prune also
+runs when there turned out to be nothing to forget. If the prune fails, the snapshots are gone already; the
+error says so, and `r2-d2 prune` can be run again.
 
 ### prune
 

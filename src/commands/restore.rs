@@ -2,7 +2,7 @@ use crate::cli::{Process, RestoreOptions};
 use crate::commands::wipe::do_confirm;
 use crate::helpers::{human_bytes, run_blocking};
 use crate::r2::{R2D2, Requirements};
-use crate::restic::{self, RestoreRequest, RestoreSummary, absolute_path, short_id, snapshot_path};
+use crate::restic::{self, RestoreRequest, RestoreSummary, absolute_path, short_id};
 use anyhow::bail;
 use rustic_core::repofile::SnapshotFile;
 use std::path::Path;
@@ -60,7 +60,7 @@ impl Process for RestoreOptions {
                 "`{}` names no path after the `:`; leave the `:` out to restore everything.",
                 self.snapshot
             ),
-            Some((snapshot, path)) => (snapshot.to_string(), Some(snapshot_path(Path::new(path))?)),
+            Some((snapshot, path)) => (snapshot.to_string(), Some(absolute_path(Path::new(path))?)),
             None => (self.snapshot, None),
         };
 
@@ -71,7 +71,7 @@ impl Process for RestoreOptions {
             includes: self
                 .includes
                 .iter()
-                .map(|path| snapshot_path(Path::new(path)))
+                .map(|path| absolute_path(Path::new(path)))
                 .collect::<anyhow::Result<_>>()?,
             target: self
                 .target

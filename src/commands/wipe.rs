@@ -68,16 +68,27 @@ impl Process for WipeOptions {
             bail!("No bucket configured to wipe!")
         };
 
-        if do_confirm(
-            format!("Are you sure you want to remove bucket '{}'? [yN]", &bucket),
-            self.yes,
-            false,
-        ) {
+        let removes_bucket = self.include_bucket && r2.is_cloudflare();
+        let question = match (self.include_contents, removes_bucket) {
+            (true, true) => format!("Are you sure you want to remove bucket '{bucket}'? [yN]"),
+            (true, false) => format!(
+                "Are you sure you want to remove everything in bucket '{bucket}'? The bucket itself stays. [yN]"
+            ),
+            (false, true) => format!(
+                "Are you sure you want to remove bucket '{bucket}'? (it has to be empty already) [yN]"
+            ),
+            (false, false) => {
+                eprintln!("Nothing to do: neither the contents nor the bucket are to be removed.");
+                return Ok(0);
+            },
+        };
+
+        if do_confirm(question, self.yes, false) {
             if self.include_contents {
                 empty_repo(&r2).await?;
             }
 
-            if self.include_bucket && r2.is_cloudflare() {
+            if removes_bucket {
                 r2.delete_bucket_py(bucket, None).await?;
                 eprintln!("Bucket `{bucket}` deleted.");
             }
