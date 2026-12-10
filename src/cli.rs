@@ -427,14 +427,29 @@ pub struct WipeOptions {
     pub yes: bool,
     pub bucket: Option<String>,
 
+    // `--include-bucket=false` switches a part off; as plain flags these two could only ever be true
     #[clap(
         long,
         help = "Also remove bucket contents (bucket must be empty before removing)",
-        default_value = "true"
+        value_name = "BOOL",
+        action = clap::ArgAction::Set,
+        num_args = 0..=1,
+        require_equals = true,
+        default_value_t = true,
+        default_missing_value = "true"
     )]
     pub include_contents: bool,
 
-    #[clap(long, help = "Also remove bucket itself", default_value = "true")]
+    #[clap(
+        long,
+        help = "Also remove bucket itself",
+        value_name = "BOOL",
+        action = clap::ArgAction::Set,
+        num_args = 0..=1,
+        require_equals = true,
+        default_value_t = true,
+        default_missing_value = "true"
+    )]
     pub include_bucket: bool,
 }
 
@@ -672,6 +687,36 @@ mod tests {
         };
         assert!(options.dry_run && options.prune_options.instant_delete);
         assert_eq!(options.prune_options.max_repack.as_deref(), Some("1GB"));
+    }
+
+    #[test]
+    fn wipe_parts_can_be_switched_off() {
+        let wipe = |args: &[&str]| {
+            let Commands::Wipe(options) = parse(args).cmd else {
+                panic!("expected wipe");
+            };
+            options
+        };
+
+        let options = wipe(&["wipe"]);
+        assert!(options.include_contents && options.include_bucket && !options.yes);
+        assert_eq!(options.bucket, None);
+
+        // the old spelling, as a flag, still means yes; the bucket name is not taken for a value
+        let options = wipe(&[
+            "wipe",
+            "--include-bucket",
+            "--include-contents",
+            "my-bucket",
+        ]);
+        assert!(options.include_contents && options.include_bucket);
+        assert_eq!(options.bucket.as_deref(), Some("my-bucket"));
+
+        let options = wipe(&["wipe", "my-bucket", "--include-bucket=false", "-y"]);
+        assert!(options.include_contents && !options.include_bucket && options.yes);
+
+        let options = wipe(&["wipe", "--include-contents=false"]);
+        assert!(!options.include_contents && options.include_bucket);
     }
 
     #[test]
