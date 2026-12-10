@@ -316,6 +316,55 @@ fn check_destination(
     Ok(())
 }
 
+/// Symbolic links from the snapshot that are also a symbolic link on disk, and whether that one points
+/// somewhere else now.
+///
+/// Rustic only knows how to create a link, which fails when there already is one: a changed link would be
+/// left as it is (with a warning), an unchanged one gives the same warning for nothing. So these are
+/// removed right before restoring, and rustic puts them back as they are in the snapshot.
+fn existing_symlinks(
+    job: &RestoreJob,
+    nodes: impl Iterator<Item = rustic_core::RusticResult<(PathBuf, rustic_core::repofile::Node)>>,
+) -> anyhow::Result<Vec<(PathBuf, bool)>> {
+    let mut links = Vec::new();
+
+    for entry in nodes {
+        let (path, node) = entry?;
+        if !node.is_symlink() {
+            continue;
+        }
+
+        let on_disk = job.destination.join(&path);
+        if let Ok(target) = std::fs::read_link(&on_disk) {
+            let changed = target != node.node_type.to_link();
+            links.push((on_disk, changed));
+        }
+    }
+
+    Ok(links)
+}
+
+fn changed_symlinks(
+    job: &RestoreJob,
+    nodes: impl Iterator<Item = rustic_core::RusticResult<(PathBuf, rustic_core::repofile::Node)>>,
+) -> anyhow::Result<u64> {
+    let links = existing_symlinks(job, nodes)?;
+
+    Ok(links.iter().filter(|(_, changed)| *changed).count() as u64)
+}
+
+fn remove_existing_symlinks(
+    job: &RestoreJob,
+    nodes: impl Iterator<Item = rustic_core::RusticResult<(PathBuf, rustic_core::repofile::Node)>>,
+) -> anyhow::Result<()> {
+    for (link, _) in existing_symlinks(job, nodes)? {
+        std::fs::remove_file(&link)
+            .with_context(|| format!("Could not replace the link `{}`", link.display()))?;
+    }
+
+    Ok(())
+}
+
 #[derive(Debug, Clone)]
 pub struct RestoreOutcome {
     pub snapshot: SnapshotFile,
@@ -457,6 +506,8 @@ pub fn restore(
             .with_context(|| format!("Could not plan restoring `{}`", job.destination.display()))?;
 
         summary.destinations.push(job.destination.clone());
+        // rustic does not count links; one that points elsewhere now is an overwrite like any other
+        summary.files_overwritten += changed_symlinks(job, repo.ls(&job.node, &ls_opts)?)?;
         summary.files_new += plan.stats.files.restore;
         summary.files_overwritten += plan.stats.files.modify;
         summary.files_unchanged += plan.stats.files.unchanged + plan.stats.files.verified;
@@ -481,6 +532,8 @@ pub fn restore(
         let plan = repo
             .prepare_restore(&restore_opts, nodes.clone(), &destination, false)
             .with_context(|| format!("Could not prepare `{}`", job.destination.display()))?;
+
+        remove_existing_symlinks(job, repo.ls(&job.node, &ls_opts)?)?;
 
         repo.restore(plan, &restore_opts, nodes, &destination)
             .with_context(|| format!("Restoring to `{}` failed", job.destination.display()))?;
@@ -1055,6 +1108,67 @@ mod tests {
         assert!(!root.join("new-file.txt").exists());
         assert!(!root.join("debug.log").exists());
         assert!(root.join("readme.md").exists());
+    }
+
+    #[test]
+    fn existing_symlinks_are_restored_without_complaints() {
+        use std::os::unix::fs::symlink;
+
+        let repo_dir = tempfile::tempdir().expect("tempdir");
+        let source = source_tree();
+        let root = source.path();
+        symlink("readme.md", root.join("same.md")).expect("symlink");
+        symlink("readme.md", root.join("moved.md")).expect("symlink");
+        symlink("readme.md", root.join("gone.md")).expect("symlink");
+
+        init_repository(repository(repo_dir.path(), PASSWORD)).expect("init");
+        let request = BackupRequest {
+            paths: vec![root.to_path_buf()],
+            ..Default::default()
+        };
+        backup(repository(repo_dir.path(), PASSWORD), &request).expect("backup");
+
+        // one link points elsewhere now, one is gone, one is untouched
+        fs::remove_file(root.join("moved.md")).expect("remove");
+        symlink("src/main.rs", root.join("moved.md")).expect("symlink");
+        fs::remove_file(root.join("gone.md")).expect("remove");
+
+        // the changed link is part of the plan, and a dry run leaves it alone
+        let dry = RestoreRequest {
+            dry_run: true,
+            ..restore_request(None)
+        };
+        let outcome = restore(repository(repo_dir.path(), PASSWORD), &dry, |_, _| {
+            panic!("no confirmation for dry runs")
+        })
+        .expect("dry run");
+        assert_eq!(outcome.summary.files_overwritten, 1);
+        assert!(outcome.summary.is_destructive(false));
+        assert_eq!(
+            fs::read_link(root.join("moved.md")).expect("link"),
+            Path::new("src/main.rs")
+        );
+
+        let outcome = restore(
+            repository(repo_dir.path(), PASSWORD),
+            &restore_request(None),
+            |_, _| true,
+        )
+        .expect("restore");
+        assert!(outcome.restored);
+
+        for name in ["same.md", "moved.md", "gone.md"] {
+            assert_eq!(
+                fs::read_link(root.join(name)).expect("link"),
+                Path::new("readme.md"),
+                "{name}"
+            );
+        }
+        // the file the changed link pointed at was not written through
+        assert_eq!(
+            fs::read_to_string(root.join("src/main.rs")).expect("read"),
+            "fn main() {}"
+        );
     }
 
     #[test]
