@@ -12,7 +12,13 @@ impl Process for AuthOptions {
             eprintln!("{:}", &r2d2);
         }
 
-        let verification = r2d2.verify_py().await?;
+        let verification = r2d2.verify_py().await.inspect_err(|_| {
+            if !r2d2.has_account_id() {
+                eprintln!(
+                    "Hint: a token that belongs to an account (not to a user) can only be checked together with `R2_ACCOUNT_ID`."
+                );
+            }
+        })?;
 
         // Obfuscate the verification ID
         let id = &verification.id;

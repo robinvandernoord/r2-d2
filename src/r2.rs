@@ -859,6 +859,10 @@ impl R2D2 {
         settings.build(requirements)
     }
 
+    pub const fn has_account_id(&self) -> bool {
+        self.account_id.is_some()
+    }
+
     /// The Cloudflare API (bucket management, usage) needs an account id and API token.
     pub const fn has_api_access(&self) -> bool {
         self.account_id.is_some() && self.apikey.is_some()
