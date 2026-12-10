@@ -14,6 +14,7 @@ impl Process for BackupOptions {
             exclude_files: self.exclude_files.iter().map(PathBuf::from).collect(),
             tags: self.tags,
             host: self.host,
+            time: self.time,
             dry_run: self.dry_run,
         };
         let dry_run = request.dry_run;

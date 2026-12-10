@@ -153,6 +153,13 @@ pub struct BackupOptions {
     )]
     pub host: Option<String>,
 
+    #[clap(
+        long,
+        value_name = "TIME",
+        help = "Time to store in the snapshot instead of now, e.g. 2026-01-31T12:00:00+01:00"
+    )]
+    pub time: Option<String>,
+
     #[clap(long, help = "Show what would be backed up without uploading anything")]
     pub dry_run: bool,
 }
@@ -200,6 +207,205 @@ pub struct SnapshotsOptions {
     pub json: bool,
 }
 
+/// Options that pick the snapshots a command looks at.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Default, Parser)]
+pub struct SnapshotFilterOptions {
+    #[clap(
+        long = "host",
+        value_name = "HOST",
+        help = "Only consider snapshots made on this host (can be used multiple times)"
+    )]
+    pub hosts: Vec<String>,
+
+    #[clap(
+        long = "path",
+        value_name = "PATH",
+        help = "Only consider snapshots that were made of this path (can be used multiple times, all have to match)"
+    )]
+    pub paths: Vec<String>,
+
+    #[clap(
+        long = "tag",
+        value_name = "TAG[,TAG]",
+        help = "Only consider snapshots with all of these tags (can be used multiple times, one has to match)"
+    )]
+    pub tags: Vec<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Default, Parser)]
+pub struct PruneTuningOptions {
+    #[clap(
+        long,
+        help = "Delete unused pack files right away instead of marking them for a later prune. Only use this when no backup is running"
+    )]
+    pub instant_delete: bool,
+
+    #[clap(
+        long,
+        value_name = "LIMIT",
+        help = "Unused data that may stay behind in partly used packs: a percentage of the repository size, a size like 500MB, or 'unlimited' [default: 5%]"
+    )]
+    pub max_unused: Option<String>,
+
+    #[clap(
+        long,
+        value_name = "LIMIT",
+        help = "Data that may be rewritten to get rid of unused data: a percentage, a size, or 'unlimited' [default: 10%]"
+    )]
+    pub max_repack: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Default, Parser)]
+#[clap(
+    about = "Remove snapshots, by id or by a retention policy (--keep-*)",
+    after_help = "Removing a snapshot does not free storage by itself; add --prune or run `r2-d2 prune` afterwards."
+)]
+pub struct ForgetOptions {
+    #[arg(
+        value_name = "SNAPSHOT",
+        help = "(The start of) the ids of the snapshots to remove; without ids the --keep-* options decide"
+    )]
+    pub snapshots: Vec<String>,
+
+    #[clap(
+        short = 'l',
+        long,
+        value_name = "N",
+        allow_negative_numbers = true,
+        help = "Keep the last N snapshots (-1 for all)"
+    )]
+    pub keep_last: Option<i32>,
+
+    #[clap(
+        short = 'H',
+        long,
+        value_name = "N",
+        allow_negative_numbers = true,
+        help = "Keep the last snapshot of each of the last N hours that have one"
+    )]
+    pub keep_hourly: Option<i32>,
+
+    #[clap(
+        short = 'd',
+        long,
+        value_name = "N",
+        allow_negative_numbers = true,
+        help = "Keep the last snapshot of each of the last N days that have one"
+    )]
+    pub keep_daily: Option<i32>,
+
+    #[clap(
+        short = 'w',
+        long,
+        value_name = "N",
+        allow_negative_numbers = true,
+        help = "Keep the last snapshot of each of the last N weeks that have one"
+    )]
+    pub keep_weekly: Option<i32>,
+
+    #[clap(
+        short = 'm',
+        long,
+        value_name = "N",
+        allow_negative_numbers = true,
+        help = "Keep the last snapshot of each of the last N months that have one"
+    )]
+    pub keep_monthly: Option<i32>,
+
+    #[clap(
+        long,
+        value_name = "N",
+        allow_negative_numbers = true,
+        help = "Keep the last snapshot of each of the last N years that have one"
+    )]
+    pub keep_yearly: Option<i32>,
+
+    #[clap(
+        long,
+        value_name = "DURATION",
+        help = "Keep snapshots newer than this, counted back from the latest snapshot: e.g. 1y5m7d2h, 30d"
+    )]
+    pub keep_within: Option<String>,
+
+    #[clap(
+        long,
+        value_name = "DURATION",
+        help = "Keep hourly snapshots newer than this"
+    )]
+    pub keep_within_hourly: Option<String>,
+
+    #[clap(
+        long,
+        value_name = "DURATION",
+        help = "Keep daily snapshots newer than this"
+    )]
+    pub keep_within_daily: Option<String>,
+
+    #[clap(
+        long,
+        value_name = "DURATION",
+        help = "Keep weekly snapshots newer than this"
+    )]
+    pub keep_within_weekly: Option<String>,
+
+    #[clap(
+        long,
+        value_name = "DURATION",
+        help = "Keep monthly snapshots newer than this"
+    )]
+    pub keep_within_monthly: Option<String>,
+
+    #[clap(
+        long,
+        value_name = "DURATION",
+        help = "Keep yearly snapshots newer than this"
+    )]
+    pub keep_within_yearly: Option<String>,
+
+    #[clap(
+        long = "keep-tag",
+        value_name = "TAG[,TAG]",
+        help = "Keep snapshots with all of these tags (can be used multiple times)"
+    )]
+    pub keep_tags: Vec<String>,
+
+    #[clap(flatten)]
+    pub filter: SnapshotFilterOptions,
+
+    #[clap(
+        short,
+        long,
+        value_name = "GROUP",
+        help = "Apply the policy to each group of snapshots with the same host, paths and/or tags; '' for one group [default: host,paths]"
+    )]
+    pub group_by: Option<String>,
+
+    #[clap(
+        long,
+        help = "Also prune the repository afterwards, to give the storage back"
+    )]
+    pub prune: bool,
+
+    #[clap(flatten)]
+    pub prune_options: PruneTuningOptions,
+
+    #[clap(long, help = "Show what would be removed without removing anything")]
+    pub dry_run: bool,
+
+    #[clap(short, long, help = "Don't ask before removing snapshots")]
+    pub yes: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Default, Parser)]
+#[clap(about = "Remove data from the repository that no snapshot uses anymore")]
+pub struct PruneOptions {
+    #[clap(flatten)]
+    pub prune_options: PruneTuningOptions,
+
+    #[clap(long, help = "Show what would be removed without removing anything")]
+    pub dry_run: bool,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Default, Parser)]
 pub struct WipeOptions {
     #[clap(short, long, help = "Don't ask for confirmation")]
@@ -219,6 +425,8 @@ pub struct WipeOptions {
 
 macro_rules! register_cli {
     ($name:ident { $($variant:ident($opts:ty)),* $(,)? }) => {
+        // one value per run, so the size of the largest set of options does not matter
+        #[allow(clippy::large_enum_variant)]
         #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Parser)]
         pub enum $name {
             $($variant($opts)),*
@@ -240,6 +448,8 @@ register_cli!(Commands {
     Backup(BackupOptions),
     Restore(RestoreOptions),
     Snapshots(SnapshotsOptions),
+    Forget(ForgetOptions),
+    Prune(PruneOptions),
 
     // helper commands
     Auth(AuthOptions),
@@ -324,6 +534,80 @@ mod tests {
             parse(&["snapshots", "--json"]).cmd,
             Commands::Snapshots(SnapshotsOptions { json: true })
         );
+    }
+
+    #[test]
+    fn forget_takes_a_policy_filters_and_prune_options() {
+        let Commands::Forget(options) = parse(&[
+            "forget",
+            "--keep-last",
+            "7",
+            "-d",
+            "14",
+            "--keep-weekly=-1",
+            "--keep-within",
+            "30d",
+            "--keep-tag",
+            "important",
+            "--host",
+            "laptop",
+            "--path",
+            "/srv",
+            "--tag",
+            "nightly",
+            "--group-by",
+            "host",
+            "--prune",
+            "--max-unused",
+            "0%",
+            "--dry-run",
+        ])
+        .cmd
+        else {
+            panic!("expected forget");
+        };
+
+        assert_eq!(options.keep_last, Some(7));
+        assert_eq!(options.keep_daily, Some(14));
+        assert_eq!(options.keep_weekly, Some(-1));
+        assert_eq!(options.keep_within.as_deref(), Some("30d"));
+        assert_eq!(options.keep_tags, vec!["important"]);
+        assert_eq!(options.filter.hosts, vec!["laptop"]);
+        assert_eq!(options.filter.paths, vec!["/srv"]);
+        assert_eq!(options.filter.tags, vec!["nightly"]);
+        assert_eq!(options.group_by.as_deref(), Some("host"));
+        assert!(options.prune && options.dry_run && !options.yes);
+        assert_eq!(options.prune_options.max_unused.as_deref(), Some("0%"));
+        assert_eq!(options.snapshots, Vec::<String>::new());
+
+        let Commands::Forget(options) = parse(&["forget", "abc123", "def456", "--yes"]).cmd else {
+            panic!("expected forget");
+        };
+        assert_eq!(options.snapshots, vec!["abc123", "def456"]);
+        assert!(options.yes);
+        assert_eq!(options.keep_last, None);
+    }
+
+    #[test]
+    fn prune_flags() {
+        let Commands::Prune(options) = parse(&["prune"]).cmd else {
+            panic!("expected prune");
+        };
+        assert!(!options.dry_run && !options.prune_options.instant_delete);
+
+        let Commands::Prune(options) = parse(&[
+            "prune",
+            "--dry-run",
+            "--instant-delete",
+            "--max-repack",
+            "1GB",
+        ])
+        .cmd
+        else {
+            panic!("expected prune");
+        };
+        assert!(options.dry_run && options.prune_options.instant_delete);
+        assert_eq!(options.prune_options.max_repack.as_deref(), Some("1GB"));
     }
 
     #[test]
