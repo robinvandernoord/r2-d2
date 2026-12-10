@@ -1,0 +1,70 @@
+name: CI
+
+on:
+  push:
+    branches: [master]
+  pull_request:
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  lint:
+    name: fmt and clippy
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+      - uses: Swatinem/rust-cache@v2
+      - name: cargo fmt
+        run: cargo fmt --check
+      # The lints in Cargo.toml (pedantic, nursery) are warnings and stay warnings here: clippy fails the
+      # job on errors only. New code is expected not to add warnings, see the output of this step.
+      - name: cargo clippy
+        run: cargo clippy --all-targets
+
+  test:
+    name: cargo test
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      # with restic installed the compatibility tests run too (they are skipped without it)
+      - name: Install restic
+        run: sudo apt-get update && sudo apt-get install -y restic
+      - name: cargo test
+        run: cargo test
+
+  s3:
+    name: CLI against a local S3 server
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - uses: astral-sh/setup-uv@v6
+      - name: Install restic
+        run: sudo apt-get update && sudo apt-get install -y restic
+      - name: Build and install r2-d2
+        run: |
+          uv venv .venv
+          echo "$PWD/.venv/bin" >> "$GITHUB_PATH"
+          VIRTUAL_ENV="$PWD/.venv" uvx maturin develop
+      - name: Python module and type stubs
+        run: |
+          uv pip install --python .venv/bin/python pytest
+          .venv/bin/python -m pytest tests
+      # each script starts its own throwaway S3 server (rustfs) in Docker and removes it again
+      - name: Round trip (init, backup, snapshots, restore, upload, wipe)
+        run: scripts/s3-roundtrip.sh
+      - name: Bucket creation
+        run: scripts/s3-bucket-creation.sh
+      - name: Forget and prune
+        run: scripts/s3-forget-prune.sh

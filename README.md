@@ -232,8 +232,9 @@ Both ways leave a valid restic repository: `restic check` passes in between (res
 
 ```bash
 uvx maturin develop   # build and install into the active virtualenv
-cargo test            # offline tests; the restic compatibility test is skipped when restic is not installed
+cargo test            # offline tests; the restic compatibility tests are skipped when restic is not installed
 cargo clippy --all-targets
+pytest tests          # the Python module and its type stubs (needs the installed package)
 ```
 
 The tests run the real backup and restore code against a repository in a temp directory.
@@ -243,3 +244,13 @@ needed:
 - `scripts/s3-roundtrip.sh`: init, backup, snapshots, restore, and the restic CLI reading the result
 - `scripts/s3-bucket-creation.sh`: bucket creation in `init`
 - `scripts/s3-forget-prune.sh`: forget and prune, with `restic check --read-data` after every step
+
+GitHub Actions (`.github/workflows/ci.yml`) runs all of the above on every push to `master` and on pull
+requests: formatting and clippy, `cargo test` with restic installed, and the three scripts.
+
+### Python
+
+The package is a thin wrapper around the compiled module: `r2_d2.main()` runs the command line interface
+(this is what the `r2-d2` command does), and `r2_d2.usage_sync()` / `await r2_d2.usage()` return the usage
+of the configured bucket. Everything else is only available as a command; `r2_d2/r2_d2.pyi` describes the
+compiled module for type checkers.
