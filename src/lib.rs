@@ -27,6 +27,7 @@ mod logging;
 pub mod restic;
 pub mod rustic_backends;
 mod rustic_progress;
+pub mod s3_bucket;
 
 pub fn future_into_py_catch_panic<
     F: Future<Output = PyResult<T>> + Send + 'static,
