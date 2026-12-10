@@ -87,7 +87,7 @@ impl<T> ApiResponse<T> {
                         msg.push('\n');
                     }
 
-                    anyhow!("{msg}")
+                    anyhow!("{}", msg.trim_end())
                 }
             },
         ))
@@ -924,14 +924,34 @@ impl R2D2 {
 
     // medium level (api endpoints):
 
+    /// Check the API token.
+    ///
+    /// Cloudflare has two kinds of tokens with each their own verify endpoint: user tokens (created in a
+    /// profile) and account tokens (created in an account). The other kind is simply "invalid" to each
+    /// endpoint, so both are tried.
     pub async fn verify(&self) -> anyhow::Result<ApiResponse<TokenVerifyData>> {
         // start with /user so it doesn't prepend /accounts/<id>/r2:
         let Some(request) = self.request_get("/user/tokens/verify") else {
             bail!("Request for '{}' could not be set up.", "verify");
         };
 
-        request.send_and_parse().await
+        let as_user_token: ApiResponse<TokenVerifyData> = request.send_and_parse().await?;
+        if as_user_token.success {
+            return Ok(as_user_token);
+        }
+
+        // relative to /accounts/<id>/r2/
+        let Some(request) = self.request_get("../tokens/verify") else {
+            return Ok(as_user_token);
+        };
+
+        match request.send_and_parse::<TokenVerifyData>().await {
+            Ok(as_account_token) if as_account_token.success => Ok(as_account_token),
+            // neither worked: the answer for a user token is the one people expect to see
+            _ => Ok(as_user_token),
+        }
     }
+
     pub async fn verify_py(&self) -> PyResult<TokenVerifyData> {
         api_to_python!(self, verify)
     }
@@ -1645,6 +1665,49 @@ mod tests {
         );
         assert_eq!(jurisdiction("http://127.0.0.1:9000"), None);
         assert_eq!(jurisdiction("https://eu.example.com"), None);
+    }
+
+    const TOKEN_INVALID: &str = r#"{"success":false,"errors":[{"code":1000,"message":"Invalid API Token"}],"messages":[],"result":null}"#;
+    const TOKEN_ACTIVE: &str = r#"{"success":true,"errors":[],"messages":[],"result":{"id":"0123456789abcdef","status":"active"}}"#;
+
+    #[tokio::test]
+    async fn account_tokens_are_verified_too() {
+        let (api, server) = fake_api(vec![(401, TOKEN_INVALID), (200, TOKEN_ACTIVE)]).await;
+        let r2 = cloudflare_client(&api);
+
+        let verified = r2
+            .verify()
+            .await
+            .and_then(ApiResponse::into_error)
+            .expect("verified");
+        assert!(verified.ok());
+
+        let requests = server.await.expect("server");
+        assert!(
+            requests[0].starts_with("GET /client/v4/user/tokens/verify HTTP/1.1"),
+            "{}",
+            requests[0]
+        );
+        assert!(
+            requests[1].starts_with("GET /client/v4//accounts/account/tokens/verify HTTP/1.1"),
+            "{}",
+            requests[1]
+        );
+    }
+
+    #[tokio::test]
+    async fn a_token_of_neither_kind_is_invalid() {
+        let (api, server) = fake_api(vec![(401, TOKEN_INVALID), (401, TOKEN_INVALID)]).await;
+        let r2 = cloudflare_client(&api);
+
+        let err = r2
+            .verify()
+            .await
+            .and_then(ApiResponse::into_error)
+            .expect_err("invalid");
+        assert!(err.to_string().contains("Invalid API Token"), "{err}");
+
+        server.await.expect("server");
     }
 
     #[tokio::test]
