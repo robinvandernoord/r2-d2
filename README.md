@@ -30,7 +30,7 @@ Later sources overwrite earlier ones:
 |------------------------|----------------------------------|-----------------------------------------------------------------|
 | `R2_ACCOUNT_ID`        | everything on Cloudflare         | Cloudflare account ID, also determines the S3 endpoint          |
 | `R2_API_TOKEN`         | bucket management                | Cloudflare API token                                            |
-| `R2_ACCESS_KEY_ID`     | reading and writing data         | S3 credentials of an R2 API token                               |
+| `R2_ACCESS_KEY_ID`     | reading and writing data         | S3 credentials of an R2 API token (`init` can create them)      |
 | `R2_SECRET_ACCESS_KEY` | reading and writing data         |                                                                 |
 | `R2_BUCKET`            | reading and writing data         | bucket that holds the restic repository                         |
 | `R2_REPO_PASSWORD`     | everything in the repository     | encrypts the repository; without it the backups can not be read |
@@ -62,6 +62,7 @@ that already contains a repository you have to enter its password, which is chec
 
 - `--bucket NAME`: bucket to use (saved to the project config when it differs from what is stored)
 - `--yes` / `--no`: answer the yes/no questions up front
+- `--create-access-keys`: create S3 access keys for the bucket when none are configured (see below)
 - `--no-interaction`: never prompt. Everything has to come from config files, the environment and flags;
   a missing bucket is created (unless `--no` is given). When the project has no `./.r2` yet, one is created
   with the non-secret settings (bucket, endpoint, region). Credentials from the environment are never
@@ -78,6 +79,31 @@ A missing bucket is created in one of two ways:
   use other keys) and run it again.
 
 A bucket that already exists is never changed.
+
+#### Access keys for just this bucket
+
+When no S3 access keys are configured, `init` on Cloudflare offers to create them: a new API token named
+`r2-d2: <bucket>` with `Object Read & Write` on that one bucket and nothing else. The S3 credentials that
+belong to it (the token id, and the SHA-256 of its value) are written to the bucket config as
+`R2_ACCESS_KEY_ID` and `R2_SECRET_ACCESS_KEY`; the token value itself is not kept. So a project only holds
+keys for its own bucket, while the account-wide `R2_API_TOKEN` can stay in your global config (or out of
+reach of the machine that makes the backups altogether).
+
+- Interactively this is a question (default yes; `--yes`, `--no` and `--create-access-keys` answer it).
+- With `--no-interaction` it only happens with `--create-access-keys`, because it creates a credential and
+  writes it to disk: to `./.r2`, or to the `--config` file.
+- Keys that are already configured are never replaced.
+- The keys are created after the bucket, and `init` waits until R2 accepts them (new keys can take a
+  moment) before it sets up the repository.
+
+`R2_API_TOKEN` must be allowed to create API tokens for this, which a token that only manages R2 is not:
+a user token needs `API Tokens: Edit` (the "Create additional tokens" template), an account-owned token
+needs `Account API Tokens: Edit`. Without that permission `init` says so and continues the old way: it
+tells you where to create the keys by hand and asks for them (or stops, with `--no-interaction`).
+To revoke the keys, delete the token in the Cloudflare dashboard.
+
+On Cloudflare `init` now also checks that the configured access keys can reach the bucket before it touches
+the repository, so wrong keys are reported as such.
 
 ### backup
 

@@ -222,6 +222,103 @@ impl TokenVerifyData {
     }
 }
 
+/// Who an API token belongs to. Cloudflare keeps the two kinds apart, each with its own endpoints.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TokenOwner {
+    /// Created in a user profile ("My Profile -> API Tokens").
+    User,
+    /// Created in an account ("Manage Account -> Account API Tokens").
+    Account,
+}
+
+impl TokenOwner {
+    /// Where the tokens of this kind live in the API (see [`R2D2::build_url`] for the two notations).
+    const fn tokens_endpoint(self) -> &'static str {
+        match self {
+            Self::User => "/user/tokens",
+            // relative to /accounts/<id>/r2/
+            Self::Account => "../tokens",
+        }
+    }
+
+    /// The permission a token of this kind needs before it may create other tokens.
+    pub const fn permission_to_create_tokens(self) -> &'static str {
+        match self {
+            Self::User => {
+                "`API Tokens: Edit` (user tokens: the \"Create additional tokens\" template)"
+            },
+            Self::Account => "`Account API Tokens: Edit`",
+        }
+    }
+}
+
+/// The permission group behind "Object Read & Write" in the dashboard: objects only, and it can be limited
+/// to single buckets.
+pub const BUCKET_ITEM_WRITE: &str = "Workers R2 Storage Bucket Item Write";
+
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct PermissionGroup {
+    pub id: String,
+    pub name: String,
+}
+
+/// A freshly created API token. The value is only ever shown in this one response.
+#[derive(Deserialize, Clone)]
+pub struct CreatedToken {
+    pub id: String,
+    pub value: String,
+}
+
+impl Debug for CreatedToken {
+    fn fmt(
+        &self,
+        f: &mut Formatter<'_>,
+    ) -> std::fmt::Result {
+        f.debug_struct("CreatedToken")
+            .field("id", &self.id)
+            .finish_non_exhaustive()
+    }
+}
+
+/// S3 credentials that only work for one bucket, and the API token they belong to.
+#[derive(Clone, PartialEq, Eq)]
+pub struct BucketAccessKeys {
+    /// Also the id of the API token.
+    pub access_key_id: String,
+    pub secret_access_key: String,
+    /// Name of the API token, as shown in the Cloudflare dashboard.
+    pub token_name: String,
+    pub owner: TokenOwner,
+}
+
+impl Debug for BucketAccessKeys {
+    fn fmt(
+        &self,
+        f: &mut Formatter<'_>,
+    ) -> std::fmt::Result {
+        f.debug_struct("BucketAccessKeys")
+            .field("access_key_id", &self.access_key_id)
+            .field("token_name", &self.token_name)
+            .field("owner", &self.owner)
+            .finish_non_exhaustive()
+    }
+}
+
+/// R2 takes the SHA-256 of an API token's value as the S3 secret that goes with it (and the token's id as
+/// the access key id).
+pub fn s3_secret_of_token(token_value: &str) -> String {
+    use sha2::{Digest, Sha256};
+    use std::fmt::Write;
+
+    Sha256::digest(token_value.as_bytes()).iter().fold(
+        String::with_capacity(64),
+        |mut hex, byte| {
+            let _ = write!(hex, "{byte:02x}");
+            hex
+        },
+    )
+}
+
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct Message {
     #[serde(rename = "code")]
@@ -634,6 +731,10 @@ impl R2D2Builder {
         self.repo_password.is_some()
     }
 
+    pub const fn has_access_keys(&self) -> bool {
+        self.aws_access_key_id.is_some() && self.aws_secret_access_key.is_some()
+    }
+
     /// The non-secret, project-level settings of `self` that are not yet stored in `stored`,
     /// as lines for a config file. Credentials are deliberately left out.
     pub fn unsaved_project_settings(
@@ -965,7 +1066,32 @@ impl R2D2 {
         self.repo_password = Some(password);
     }
 
+    pub fn set_access_keys(
+        &mut self,
+        access_key_id: String,
+        secret_access_key: String,
+    ) {
+        self.aws_access_key_id = Some(access_key_id);
+        self.aws_secret_access_key = Some(secret_access_key);
+    }
+
+    pub const fn has_access_keys(&self) -> bool {
+        self.aws_access_key_id.is_some() && self.aws_secret_access_key.is_some()
+    }
+
     // medium level (api endpoints):
+
+    async fn verify_as(
+        &self,
+        owner: TokenOwner,
+    ) -> anyhow::Result<ApiResponse<TokenVerifyData>> {
+        let endpoint = format!("{}/verify", owner.tokens_endpoint());
+        let Some(request) = self.request_get(&endpoint) else {
+            bail!("Request for '{}' could not be set up.", "verify");
+        };
+
+        request.send_and_parse().await
+    }
 
     /// Check the API token.
     ///
@@ -973,25 +1099,161 @@ impl R2D2 {
     /// profile) and account tokens (created in an account). The other kind is simply "invalid" to each
     /// endpoint, so both are tried.
     pub async fn verify(&self) -> anyhow::Result<ApiResponse<TokenVerifyData>> {
-        // start with /user so it doesn't prepend /accounts/<id>/r2:
-        let Some(request) = self.request_get("/user/tokens/verify") else {
-            bail!("Request for '{}' could not be set up.", "verify");
-        };
-
-        let as_user_token: ApiResponse<TokenVerifyData> = request.send_and_parse().await?;
+        let as_user_token = self.verify_as(TokenOwner::User).await?;
         if as_user_token.success {
             return Ok(as_user_token);
         }
 
-        // relative to /accounts/<id>/r2/
-        let Some(request) = self.request_get("../tokens/verify") else {
-            return Ok(as_user_token);
+        match self.verify_as(TokenOwner::Account).await {
+            Ok(as_account_token) if as_account_token.success => Ok(as_account_token),
+            // neither worked (or there is no account id to ask with): the answer for a user token is the one
+            // people expect to see
+            _ => Ok(as_user_token),
+        }
+    }
+
+    /// Which kind of token `R2_API_TOKEN` is; an error when it is not a working token at all.
+    pub async fn token_owner(&self) -> anyhow::Result<TokenOwner> {
+        let as_user_token = self.verify_as(TokenOwner::User).await?;
+        if as_user_token.success
+            && as_user_token
+                .result
+                .as_ref()
+                .is_some_and(TokenVerifyData::ok)
+        {
+            return Ok(TokenOwner::User);
+        }
+
+        match self.verify_as(TokenOwner::Account).await {
+            Ok(as_account_token)
+                if as_account_token.success
+                    && as_account_token
+                        .result
+                        .as_ref()
+                        .is_some_and(TokenVerifyData::ok) =>
+            {
+                Ok(TokenOwner::Account)
+            },
+            _ => Err(as_user_token
+                .into_error()
+                .err()
+                .unwrap_or_else(|| anyhow!("the token is not active"))
+                .context("`R2_API_TOKEN` is not a working API token")),
+        }
+    }
+
+    /// Look up a permission group by its exact name, among the ones tokens of this kind can hand out.
+    ///
+    /// Listing the groups takes the same permission as creating tokens does, so a token that may not create
+    /// tokens already fails here.
+    pub async fn permission_group(
+        &self,
+        owner: TokenOwner,
+        name: &str,
+    ) -> anyhow::Result<PermissionGroup> {
+        let query: String = url::form_urlencoded::byte_serialize(name.as_bytes()).collect();
+        let endpoint = format!("{}/permission_groups?name={query}", owner.tokens_endpoint());
+        let Some(request) = self.request_get(&endpoint) else {
+            bail!("Request for '{}' could not be set up.", "permission groups");
         };
 
-        match request.send_and_parse::<TokenVerifyData>().await {
-            Ok(as_account_token) if as_account_token.success => Ok(as_account_token),
-            // neither worked: the answer for a user token is the one people expect to see
-            _ => Ok(as_user_token),
+        let groups: Vec<PermissionGroup> = request
+            .send_and_parse()
+            .await
+            .and_then(ApiResponse::into_error)?;
+
+        // not relying on the server to filter
+        groups
+            .into_iter()
+            .find(|group| group.name == name)
+            .ok_or_else(|| {
+                anyhow!("Cloudflare does not offer the permission `{name}` to this token.")
+            })
+    }
+
+    /// The name a bucket goes by in the policy of an API token.
+    fn bucket_resource(
+        &self,
+        bucket: &str,
+    ) -> anyhow::Result<String> {
+        let Some(account_id) = &self.account_id else {
+            bail!("`R2_ACCOUNT_ID` is needed to create access keys.");
+        };
+        let jurisdiction = self.jurisdiction().unwrap_or("default");
+
+        Ok(format!(
+            "com.cloudflare.edge.r2.bucket.{account_id}_{jurisdiction}_{bucket}"
+        ))
+    }
+
+    /// Create an API token that may read and write the objects of one bucket and nothing else, and derive
+    /// the S3 credentials from it.
+    ///
+    /// The token is created next to `R2_API_TOKEN`: as a user token when that is one, as an account token
+    /// otherwise. `R2_API_TOKEN` has to be allowed to create tokens, which a token that only manages R2 is not.
+    pub async fn create_bucket_access_keys(
+        &self,
+        bucket: &str,
+    ) -> anyhow::Result<BucketAccessKeys> {
+        let resource = self.bucket_resource(bucket)?;
+        let owner = self.token_owner().await?;
+
+        let not_allowed = || {
+            format!(
+                "`R2_API_TOKEN` is not allowed to create API tokens (that takes the permission {})",
+                owner.permission_to_create_tokens()
+            )
+        };
+
+        let group = self
+            .permission_group(owner, BUCKET_ITEM_WRITE)
+            .await
+            .with_context(not_allowed)?;
+
+        let token_name = format!("r2-d2: {bucket}");
+        let body = serde_json::json!({
+            "name": token_name,
+            "policies": [{
+                "effect": "allow",
+                "resources": { resource: "*" },
+                "permission_groups": [{ "id": group.id }],
+            }],
+        });
+
+        let Some(request) = self.request_post(owner.tokens_endpoint(), Some(&body)) else {
+            bail!("Request for '{}' could not be set up.", "create token");
+        };
+
+        let token: CreatedToken = request
+            .send_and_parse()
+            .await
+            .and_then(ApiResponse::into_error)
+            .with_context(not_allowed)?;
+
+        Ok(BucketAccessKeys {
+            secret_access_key: s3_secret_of_token(&token.value),
+            access_key_id: token.id,
+            token_name,
+            owner,
+        })
+    }
+
+    /// Delete an API token (and with it the S3 credentials derived from it).
+    pub async fn delete_api_token(
+        &self,
+        owner: TokenOwner,
+        token_id: &str,
+    ) -> anyhow::Result<()> {
+        let endpoint = format!("{}/{token_id}", owner.tokens_endpoint());
+        let Some(request) = self.request_delete(&endpoint) else {
+            bail!("Request for '{}' could not be set up.", "delete token");
+        };
+
+        let response: ApiResponse<serde_json::Value> = request.send_and_parse().await?;
+        if response.success {
+            Ok(())
+        } else {
+            response.into_error().map(|_| ())
         }
     }
 
@@ -1221,8 +1483,10 @@ impl Display for R2D2 {
 //     }
 // }
 
+// public, so the tests of `init` can use the stand-in API as well; test helpers panic by design
 #[cfg(test)]
-mod tests {
+#[allow(clippy::missing_panics_doc)]
+pub mod tests {
     use super::*;
     use std::fs;
     use tempfile::TempDir;
@@ -1637,7 +1901,7 @@ mod tests {
     // --- Cloudflare API calls, against a stand-in server on localhost -------------------------------
 
     /// Serve canned HTTP responses (one per connection, in order) and hand back what was requested.
-    async fn fake_api(
+    pub async fn fake_api(
         responses: Vec<(u16, &'static str)>
     ) -> (String, tokio::task::JoinHandle<Vec<String>>) {
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -1695,11 +1959,11 @@ mod tests {
         (url, handle)
     }
 
-    fn cloudflare_client(api: &str) -> R2D2 {
+    pub fn cloudflare_client(api: &str) -> R2D2 {
         cloudflare_client_with(api, "")
     }
 
-    fn cloudflare_client_with(
+    pub fn cloudflare_client_with(
         api: &str,
         extra_config: &str,
     ) -> R2D2 {
@@ -1785,8 +2049,8 @@ mod tests {
         assert_eq!(jurisdiction("https://eu.example.com"), None);
     }
 
-    const TOKEN_INVALID: &str = r#"{"success":false,"errors":[{"code":1000,"message":"Invalid API Token"}],"messages":[],"result":null}"#;
-    const TOKEN_ACTIVE: &str = r#"{"success":true,"errors":[],"messages":[],"result":{"id":"0123456789abcdef","status":"active"}}"#;
+    pub const TOKEN_INVALID: &str = r#"{"success":false,"errors":[{"code":1000,"message":"Invalid API Token"}],"messages":[],"result":null}"#;
+    pub const TOKEN_ACTIVE: &str = r#"{"success":true,"errors":[],"messages":[],"result":{"id":"0123456789abcdef","status":"active"}}"#;
 
     #[tokio::test]
     async fn account_tokens_are_verified_too() {
@@ -1870,5 +2134,223 @@ mod tests {
             "{request}"
         );
         assert!(request.ends_with(r#"{"name":"bucket"}"#), "{request}");
+    }
+
+    // --- bucket-scoped access keys ----------------------------------------------------------------
+
+    pub const PERMISSION_GROUPS: &str = r#"{"success":true,"errors":[],"messages":[],"result":[{"id":"read-group","name":"Workers R2 Storage Bucket Item Read","scopes":["com.cloudflare.edge.r2.bucket"]},{"id":"write-group","name":"Workers R2 Storage Bucket Item Write","scopes":["com.cloudflare.edge.r2.bucket"]}]}"#;
+    pub const TOKEN_CREATED: &str = r#"{"success":true,"errors":[],"messages":[],"result":{"id":"new-token-id","name":"r2-d2: bucket","status":"active","value":"new-token-value"}}"#;
+    pub const UNAUTHORIZED: &str = r#"{"success":false,"errors":[{"code":9109,"message":"Unauthorized to access requested resource"}],"messages":[],"result":null}"#;
+    pub const TOKEN_DELETED: &str =
+        r#"{"success":true,"errors":[],"messages":[],"result":{"id":"new-token-id"}}"#;
+
+    /// The JSON body of a raw request as [`fake_api`] recorded it.
+    fn json_body(request: &str) -> serde_json::Value {
+        let (_, body) = request.split_once("\r\n\r\n").expect("has a body");
+        serde_json::from_str(body).expect("json body")
+    }
+
+    #[test]
+    fn s3_secret_is_the_sha256_of_the_token_value() {
+        assert_eq!(
+            s3_secret_of_token("abc"),
+            "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+        );
+        assert_eq!(s3_secret_of_token("new-token-value").len(), 64);
+    }
+
+    #[tokio::test]
+    async fn access_keys_are_made_from_a_token_for_one_bucket() {
+        let (api, server) = fake_api(vec![
+            (200, TOKEN_ACTIVE),
+            (200, PERMISSION_GROUPS),
+            (200, TOKEN_CREATED),
+        ])
+        .await;
+        let r2 = cloudflare_client(&api);
+
+        let keys = r2
+            .create_bucket_access_keys("bucket")
+            .await
+            .expect("created");
+
+        assert_eq!(keys.access_key_id, "new-token-id");
+        assert_eq!(
+            keys.secret_access_key,
+            s3_secret_of_token("new-token-value")
+        );
+        assert_eq!(keys.token_name, "r2-d2: bucket");
+        assert_eq!(keys.owner, TokenOwner::User);
+        let debug = format!("{keys:?}");
+        assert!(!debug.contains(&keys.secret_access_key), "{debug}");
+
+        let requests = server.await.expect("server");
+        assert!(
+            requests[0].starts_with("GET /client/v4/user/tokens/verify HTTP/1.1"),
+            "{}",
+            requests[0]
+        );
+        assert!(
+            requests[1].starts_with(
+                "GET /client/v4/user/tokens/permission_groups?name=Workers+R2+Storage+Bucket+Item+Write HTTP/1.1"
+            ),
+            "{}",
+            requests[1]
+        );
+        assert!(
+            requests[2].starts_with("POST /client/v4/user/tokens HTTP/1.1"),
+            "{}",
+            requests[2]
+        );
+        assert!(
+            requests[2]
+                .to_lowercase()
+                .contains("authorization: bearer token"),
+            "the configured token creates the new one"
+        );
+
+        // object access to this one bucket, nothing else
+        assert_eq!(
+            json_body(&requests[2]),
+            serde_json::json!({
+                "name": "r2-d2: bucket",
+                "policies": [{
+                    "effect": "allow",
+                    "resources": { "com.cloudflare.edge.r2.bucket.account_default_bucket": "*" },
+                    "permission_groups": [{ "id": "write-group" }],
+                }],
+            })
+        );
+    }
+
+    #[tokio::test]
+    async fn account_tokens_create_account_tokens_in_their_jurisdiction() {
+        let (api, server) = fake_api(vec![
+            (401, TOKEN_INVALID),
+            (200, TOKEN_ACTIVE),
+            (200, PERMISSION_GROUPS),
+            (200, TOKEN_CREATED),
+            (200, TOKEN_DELETED),
+        ])
+        .await;
+        let r2 = cloudflare_client_with(
+            &api,
+            "R2_ENDPOINT=https://account.eu.r2.cloudflarestorage.com\n",
+        );
+
+        let keys = r2
+            .create_bucket_access_keys("other-bucket")
+            .await
+            .expect("created");
+        assert_eq!(keys.owner, TokenOwner::Account);
+
+        r2.delete_api_token(keys.owner, &keys.access_key_id)
+            .await
+            .expect("deleted");
+
+        let requests = server.await.expect("server");
+        let line = |index: usize| requests[index].lines().next().expect("request line");
+
+        assert_eq!(line(0), "GET /client/v4/user/tokens/verify HTTP/1.1");
+        assert_eq!(
+            line(1),
+            "GET /client/v4//accounts/account/tokens/verify HTTP/1.1"
+        );
+        assert_eq!(
+            line(2),
+            "GET /client/v4//accounts/account/tokens/permission_groups?name=Workers+R2+Storage+Bucket+Item+Write HTTP/1.1"
+        );
+        assert_eq!(line(3), "POST /client/v4//accounts/account/tokens HTTP/1.1");
+        assert_eq!(
+            line(4),
+            "DELETE /client/v4//accounts/account/tokens/new-token-id HTTP/1.1"
+        );
+
+        let body = json_body(&requests[3]);
+        assert_eq!(body["name"], "r2-d2: other-bucket");
+        assert!(
+            body["policies"][0]["resources"]
+                .get("com.cloudflare.edge.r2.bucket.account_eu_other-bucket")
+                .is_some(),
+            "{body}"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_token_that_may_not_create_tokens_is_explained() {
+        // the usual case: `R2_API_TOKEN` manages R2 and nothing else. Nothing is created (a third request
+        // would find no answer waiting).
+        let (api, server) = fake_api(vec![(200, TOKEN_ACTIVE), (403, UNAUTHORIZED)]).await;
+        let r2 = cloudflare_client(&api);
+
+        let error = r2
+            .create_bucket_access_keys("bucket")
+            .await
+            .expect_err("not allowed");
+        let message = format!("{error:#}");
+
+        assert!(
+            message.contains("`R2_API_TOKEN` is not allowed to create API tokens"),
+            "{message}"
+        );
+        assert!(message.contains("`API Tokens: Edit`"), "{message}");
+        assert!(
+            message.contains("Unauthorized to access requested resource"),
+            "Cloudflare's own words are passed on: {message}"
+        );
+        assert_eq!(server.await.expect("server").len(), 2);
+
+        // the groups can be listed, but creating is refused
+        let (api, server) = fake_api(vec![
+            (200, TOKEN_ACTIVE),
+            (200, PERMISSION_GROUPS),
+            (403, UNAUTHORIZED),
+        ])
+        .await;
+        let r2 = cloudflare_client(&api);
+        let error = r2
+            .create_bucket_access_keys("bucket")
+            .await
+            .expect_err("not allowed");
+        assert!(
+            format!("{error:#}").contains("not allowed to create API tokens"),
+            "{error:#}"
+        );
+        assert_eq!(server.await.expect("server").len(), 3);
+    }
+
+    #[tokio::test]
+    async fn a_broken_token_creates_nothing() {
+        let (api, server) = fake_api(vec![(401, TOKEN_INVALID), (401, TOKEN_INVALID)]).await;
+        let r2 = cloudflare_client(&api);
+
+        let error = r2
+            .create_bucket_access_keys("bucket")
+            .await
+            .expect_err("invalid token");
+        let message = format!("{error:#}");
+
+        assert!(
+            message.contains("`R2_API_TOKEN` is not a working API token"),
+            "{message}"
+        );
+        assert!(message.contains("Invalid API Token"), "{message}");
+        assert_eq!(server.await.expect("server").len(), 2);
+    }
+
+    #[tokio::test]
+    async fn an_unknown_permission_group_is_reported() {
+        let (api, server) = fake_api(vec![(200, PERMISSION_GROUPS)]).await;
+        let r2 = cloudflare_client(&api);
+
+        let error = r2
+            .permission_group(TokenOwner::User, "No Such Permission")
+            .await
+            .expect_err("unknown");
+        assert!(
+            error.to_string().contains("does not offer the permission"),
+            "{error}"
+        );
+        server.await.expect("server");
     }
 }
