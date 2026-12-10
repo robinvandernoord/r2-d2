@@ -112,6 +112,13 @@ pub struct InitOptions {
         help = "Never prompt: take everything from config files, environment variables and flags, and fail if something is missing"
     )]
     pub no_interaction: bool,
+
+    #[clap(
+        long,
+        conflicts_with = "no",
+        help = "When no S3 access keys are configured, create keys that only work for this bucket (Cloudflare only; R2_API_TOKEN must be allowed to create API tokens)"
+    )]
+    pub create_access_keys: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Default, Parser)]
@@ -742,5 +749,11 @@ mod tests {
         assert_eq!(options.bucket.as_deref(), Some("b"));
 
         assert!(Args::try_parse_from(["r2-d2", "init", "--yes", "--no"]).is_err());
+
+        let Commands::Init(options) = parse(&["init", "--create-access-keys"]).cmd else {
+            panic!("expected init");
+        };
+        assert!(options.create_access_keys && !options.no_interaction);
+        assert!(Args::try_parse_from(["r2-d2", "init", "--create-access-keys", "--no"]).is_err());
     }
 }
