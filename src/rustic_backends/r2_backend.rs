@@ -150,7 +150,7 @@ impl R2Backend {
         }
 
         let path = tpe.dirname().to_string() + "/";
-        Ok(self
+        let entries = self
             .operator
             .list_with(&path)
             .recursive(true)
@@ -163,32 +163,54 @@ impl R2Backend {
                 )
                     .attach_context("path", path)
                     .attach_context("type", tpe.to_string())
-            )?
-            .into_iter()
-            .filter(|e| e.metadata().is_file())
-            .map(|e| -> RusticResult<(Id, u32)> {
-                Ok((
-                    e.name().parse()?,
-                    e.metadata()
-                        .content_length()
-                        .try_into()
-                        .map_err(|err|
-                            RusticError::with_source(
-                                ErrorKind::Internal,
-                                "Parsing content length `{length}` failed",
-                                err,
-                            )
-                                .attach_context("length", e.metadata().content_length().to_string())
-                        )?,
-                ))
-            })
-            .inspect(|r| {
-                if let Err(err) = r {
-                    eprintln!("Error while listing files: {}", err.display_log());
-                }
-            })
-            .filter_map(RusticResult::ok)
-            .collect())
+            )?;
+
+        let mut files = Vec::new();
+
+        for entry in entries {
+            if !entry.metadata().is_file() {
+                continue;
+            }
+
+            let Ok(id) = entry.name().parse::<Id>().inspect_err(|err| {
+                eprintln!("Error while listing files: {}", err.display_log());
+            }) else {
+                continue;
+            };
+
+            // S3 reports sizes in its listings. Services that do not (the local filesystem, in the tests) say
+            // 0 there, which no file of a repository ever is; ask for the size of those one by one, since
+            // `prune` compares it with the index.
+            let mut length = entry.metadata().content_length();
+            if length == 0 {
+                length = self
+                    .operator
+                    .stat(entry.path())
+                    .await
+                    .map_err(|err| {
+                        RusticError::with_source(
+                            ErrorKind::Backend,
+                            "Getting the size of `{path}` failed in the backend.",
+                            err,
+                        )
+                        .attach_context("path", entry.path().to_string())
+                    })?
+                    .content_length();
+            }
+
+            let size = length.try_into().map_err(|err| {
+                RusticError::with_source(
+                    ErrorKind::Internal,
+                    "Parsing content length `{length}` failed",
+                    err,
+                )
+                .attach_context("length", length.to_string())
+            })?;
+
+            files.push((id, size));
+        }
+
+        Ok(files)
     }
 
     fn path(

@@ -1,8 +1,10 @@
 pub mod auth;
 pub mod backup;
+pub mod forget;
 pub mod init;
 pub mod list;
 pub mod overview;
+pub mod prune;
 pub mod restore;
 pub mod snapshots;
 pub mod upload;

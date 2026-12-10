@@ -8,13 +8,14 @@ use crate::rustic_backends::r2_backend::R2Backend;
 use crate::rustic_progress::ProgressBar;
 use anyhow::{Context, anyhow, bail};
 use opendal::Operator;
-use rustic_core::repofile::SnapshotFile;
+use rustic_core::repofile::{SnapshotFile, SnapshotId};
 use rustic_core::{
-    BackupOptions, ConfigOptions, KeyOptions, LocalDestination, LocalSourceFilterOptions,
-    LsOptions, OpenStatus, PathList, Repository, RepositoryOptions, RestoreOptions,
-    SnapshotOptions,
+    BackupOptions, ConfigOptions, KeepOptions, KeyOptions, LimitOption, LocalDestination,
+    LocalSourceFilterOptions, LsOptions, OpenStatus, PathList, PruneOptions, Repository,
+    RepositoryOptions, RestoreOptions, SnapshotGroupCriterion, SnapshotOptions, StringList,
 };
 use std::path::{Path, PathBuf};
+use std::time::Duration;
 
 pub type OpenRepository = Repository<ProgressBar, OpenStatus>;
 
@@ -90,6 +91,8 @@ pub struct BackupRequest {
     pub exclude_files: Vec<PathBuf>,
     pub tags: Vec<String>,
     pub host: Option<String>,
+    /// Time to store in the snapshot instead of now (RFC 3339, e.g. `2026-01-31T12:00:00+01:00`).
+    pub time: Option<String>,
     /// Go through the motions without writing anything to the repository.
     pub dry_run: bool,
 }
@@ -194,6 +197,13 @@ pub fn backup(
     }
     if let Some(host) = &request.host {
         snapshot_opts = snapshot_opts.host(host.clone());
+    }
+    if let Some(time) = &request.time {
+        snapshot_opts.time = Some(time.trim().parse().map_err(|_| {
+            anyhow!(
+                "`{time}` is not a valid --time: use a date and time with UTC offset, like `2026-01-31T12:00:00+01:00`."
+            )
+        })?);
     }
 
     let snapshot = snapshot_opts.to_snapshot()?;
@@ -546,6 +556,535 @@ pub fn restore(
     })
 }
 
+/// Which snapshots a command looks at. An empty filter matches every snapshot.
+#[derive(Debug, Clone, Default, Eq, PartialEq)]
+pub struct SnapshotFilter {
+    /// Only snapshots made on one of these hosts.
+    pub hosts: Vec<String>,
+    /// Only snapshots that were made of all of these (absolute) paths, like restic's `--path`.
+    pub paths: Vec<String>,
+    /// Each entry is a comma separated list of tags. A snapshot matches when it carries every tag of at least
+    /// one entry, like restic's `--tag`.
+    pub tags: Vec<String>,
+}
+
+impl SnapshotFilter {
+    pub const fn is_empty(&self) -> bool {
+        self.hosts.is_empty() && self.paths.is_empty() && self.tags.is_empty()
+    }
+
+    pub fn matches(
+        &self,
+        snapshot: &SnapshotFile,
+    ) -> bool {
+        let tags: Vec<StringList> = self.tags.iter().map(|tags| string_list(tags)).collect();
+
+        (self.hosts.is_empty() || self.hosts.contains(&snapshot.hostname))
+            && self.paths.iter().all(|path| snapshot.paths.contains(path))
+            && snapshot.tags.matches(&tags)
+    }
+
+    /// The filter in words, for messages like "no snapshot found for host `x`".
+    pub fn describe(&self) -> String {
+        let mut parts = Vec::new();
+
+        if !self.hosts.is_empty() {
+            parts.push(format!("host `{}`", self.hosts.join("` or `")));
+        }
+        if !self.paths.is_empty() {
+            parts.push(format!("path `{}`", self.paths.join("` and `")));
+        }
+        if !self.tags.is_empty() {
+            parts.push(format!("tag `{}`", self.tags.join("` or `")));
+        }
+
+        parts.join(", ")
+    }
+}
+
+/// A comma separated list as rustic's own list type; surrounding whitespace and empty entries are dropped.
+fn string_list(list: &str) -> StringList {
+    let mut result = StringList::default();
+    for entry in list.split(',').map(str::trim) {
+        if !entry.is_empty() {
+            result.add(entry.to_string());
+        }
+    }
+    result
+}
+
+/// Which snapshots `forget` keeps, the same rules as restic's `--keep-*` options.
+///
+/// A count of `-1` keeps all snapshots of that kind.
+#[derive(Debug, Clone, Default, Eq, PartialEq)]
+pub struct KeepPolicy {
+    pub last: Option<i32>,
+    pub hourly: Option<i32>,
+    pub daily: Option<i32>,
+    pub weekly: Option<i32>,
+    pub monthly: Option<i32>,
+    pub yearly: Option<i32>,
+    /// Durations like `2y5m7d3h`, see [`parse_keep_duration`]; counted back from the newest snapshot.
+    pub within: Option<String>,
+    pub within_hourly: Option<String>,
+    pub within_daily: Option<String>,
+    pub within_weekly: Option<String>,
+    pub within_monthly: Option<String>,
+    pub within_yearly: Option<String>,
+    /// Keep snapshots with these tags (each entry a comma separated list, all of which must be present).
+    pub tags: Vec<String>,
+}
+
+impl KeepPolicy {
+    pub fn is_empty(&self) -> bool {
+        *self == Self::default()
+    }
+
+    fn to_keep_options(&self) -> anyhow::Result<KeepOptions> {
+        let count = |name: &str, value: Option<i32>| match value {
+            Some(value) if value < -1 => {
+                bail!(
+                    "--keep-{name} {value} is not valid: use a number, or -1 to keep all of them."
+                )
+            },
+            // "keep zero" is the same as not giving the option, which is also how restic reads it
+            Some(0) | None => Ok(None),
+            Some(value) => Ok(Some(value)),
+        };
+        let within = |name: &str, value: &Option<String>| {
+            value
+                .as_deref()
+                .map(|value| {
+                    parse_keep_duration(value)
+                        .with_context(|| format!("Invalid value for --keep-{name}"))
+                })
+                .transpose()
+        };
+
+        // `KeepOptions` can not be built with a struct expression (it is non-exhaustive), and its setters would
+        // need `humantime` types by name; plain assignments avoid both.
+        let mut options = KeepOptions::default();
+        options.keep_last = count("last", self.last)?;
+        options.keep_hourly = count("hourly", self.hourly)?;
+        options.keep_daily = count("daily", self.daily)?;
+        options.keep_weekly = count("weekly", self.weekly)?;
+        options.keep_monthly = count("monthly", self.monthly)?;
+        options.keep_yearly = count("yearly", self.yearly)?;
+        options.keep_within = within("within", &self.within)?.map(Into::into);
+        options.keep_within_hourly = within("within-hourly", &self.within_hourly)?.map(Into::into);
+        options.keep_within_daily = within("within-daily", &self.within_daily)?.map(Into::into);
+        options.keep_within_weekly = within("within-weekly", &self.within_weekly)?.map(Into::into);
+        options.keep_within_monthly =
+            within("within-monthly", &self.within_monthly)?.map(Into::into);
+        options.keep_within_yearly = within("within-yearly", &self.within_yearly)?.map(Into::into);
+        options.keep_tags = self
+            .tags
+            .iter()
+            .map(|tags| string_list(tags))
+            .filter(|tags| *tags != StringList::default())
+            .collect();
+
+        Ok(options)
+    }
+}
+
+/// Parse a duration the way restic's `--keep-within` writes them: `2y5m7d3h` is two years, five months, seven
+/// days and three hours. Every part is optional, the order is fixed.
+///
+/// Unlike restic this does not count on the calendar: a month is 30.44 days and a year 365.25 days.
+pub fn parse_keep_duration(text: &str) -> anyhow::Result<Duration> {
+    const HOUR: u64 = 60 * 60;
+    const DAY: u64 = 24 * HOUR;
+    // the average month and year, the same numbers `humantime` (and with it rustic) uses
+    const UNITS: [(char, u64); 4] = [('y', 31_557_600), ('m', 2_630_016), ('d', DAY), ('h', HOUR)];
+
+    let invalid = || {
+        anyhow!(
+            "`{text}` is not a duration. Use years, months, days and hours in that order, like `2y5m7d3h`, `30d` or `12h`."
+        )
+    };
+
+    let mut seconds: u64 = 0;
+    let mut digits = String::new();
+    let mut next_unit = 0;
+
+    for character in text.trim().chars() {
+        if character.is_ascii_digit() {
+            digits.push(character);
+            continue;
+        }
+
+        let position = UNITS[next_unit..]
+            .iter()
+            .position(|(unit, _)| *unit == character)
+            .ok_or_else(invalid)?;
+        let amount: u64 = digits.parse().map_err(|_| invalid())?;
+
+        seconds = amount
+            .checked_mul(UNITS[next_unit + position].1)
+            .and_then(|part| seconds.checked_add(part))
+            .ok_or_else(invalid)?;
+
+        next_unit += position + 1;
+        digits.clear();
+    }
+
+    if !digits.is_empty() || next_unit == 0 {
+        return Err(invalid());
+    }
+
+    Ok(Duration::from_secs(seconds))
+}
+
+#[derive(Debug, Clone, Default, Eq, PartialEq)]
+pub struct ForgetRequest {
+    /// Remove exactly these snapshots ((the start of) their ids). Can not be combined with a policy or filter.
+    pub ids: Vec<String>,
+    pub keep: KeepPolicy,
+    /// Only look at these snapshots; the others are neither listed nor removed.
+    pub filter: SnapshotFilter,
+    /// How snapshots are grouped before the policy is applied to each group: a comma separated list of
+    /// `host`, `paths` and `tags`. Defaults to `host,paths`, like restic.
+    pub group_by: Option<String>,
+    /// Only work out what would happen.
+    pub dry_run: bool,
+    /// Also prune the repository afterwards, so the storage is given back too.
+    pub prune: Option<PruneRequest>,
+}
+
+/// What `forget` decided for one snapshot.
+#[derive(Debug, Clone, Eq, PartialEq)]
+pub struct ForgetDecision {
+    pub snapshot: SnapshotFile,
+    pub keep: bool,
+    /// Why it is kept (`last`, `daily`, ...); for snapshots that go: why, when there is a special reason.
+    pub reasons: Vec<String>,
+}
+
+/// The snapshots of one group (by default: same host and same paths), oldest first.
+#[derive(Debug, Clone, Eq, PartialEq)]
+pub struct ForgetGroupPlan {
+    /// Empty when there is only one, unnamed group (snapshots given by id).
+    pub title: String,
+    pub snapshots: Vec<ForgetDecision>,
+}
+
+#[derive(Debug, Clone, Default, Eq, PartialEq)]
+pub struct ForgetPlan {
+    pub groups: Vec<ForgetGroupPlan>,
+}
+
+impl ForgetPlan {
+    fn decisions(&self) -> impl Iterator<Item = &ForgetDecision> {
+        self.groups.iter().flat_map(|group| group.snapshots.iter())
+    }
+
+    pub fn remove_ids(&self) -> Vec<SnapshotId> {
+        self.decisions()
+            .filter(|decision| !decision.keep)
+            .map(|decision| decision.snapshot.id)
+            .collect()
+    }
+
+    pub fn remove_count(&self) -> usize {
+        self.decisions().filter(|decision| !decision.keep).count()
+    }
+
+    pub fn keep_count(&self) -> usize {
+        self.decisions().filter(|decision| decision.keep).count()
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct ForgetOutcome {
+    pub plan: ForgetPlan,
+    /// `false` for a dry run, when nothing had to go, or when the confirmation was declined.
+    pub removed: bool,
+    /// Filled when a prune was asked for; for a dry run this is what the prune would do.
+    pub prune: Option<PruneSummary>,
+}
+
+fn forget_plan(
+    repo: &OpenRepository,
+    request: &ForgetRequest,
+) -> anyhow::Result<ForgetPlan> {
+    if !request.ids.is_empty() {
+        if !request.keep.is_empty() || !request.filter.is_empty() {
+            bail!(
+                "Give either snapshot ids or --keep-* options (with filters), not both: ids are removed as they are."
+            );
+        }
+        if let Some(id) = request.ids.iter().find(|id| !is_snapshot_id(id)) {
+            bail!(
+                "`{id}` is not a snapshot id; `forget` wants (the start of) ids, see `r2-d2 snapshots`."
+            );
+        }
+
+        let mut snapshots = repo.get_snapshots(&request.ids).context(
+            "Could not find the snapshots to forget (see `r2-d2 snapshots` for what is available)",
+        )?;
+        snapshots.sort_by_key(|snapshot| snapshot.time);
+        snapshots.dedup_by_key(|snapshot| snapshot.id);
+
+        return Ok(ForgetPlan {
+            groups: vec![ForgetGroupPlan {
+                title: String::new(),
+                snapshots: snapshots
+                    .into_iter()
+                    .map(|snapshot| ForgetDecision {
+                        snapshot,
+                        keep: false,
+                        reasons: vec!["given by id".to_string()],
+                    })
+                    .collect(),
+            }],
+        });
+    }
+
+    if request.keep.is_empty() {
+        bail!(
+            "Nothing to forget: give at least one --keep-* option (for example --keep-last 7), or the ids of the snapshots to remove."
+        );
+    }
+
+    let keep = request.keep.to_keep_options()?;
+    let group_by: SnapshotGroupCriterion = match request.group_by.as_deref() {
+        // restic's default; rustic would also group by its own `label`
+        None => SnapshotGroupCriterion::new().hostname(true).paths(true),
+        Some(group_by) => group_by.parse().map_err(|_| {
+            anyhow!("`{group_by}` is not a valid --group-by: use a comma separated list of host, paths, tags (or an empty value for one big group).")
+        })?,
+    };
+
+    let groups = repo
+        .get_forget_snapshots(&keep, group_by, |snapshot| request.filter.matches(snapshot))
+        .context("Could not work out which snapshots to forget")?;
+
+    let mut plan = ForgetPlan::default();
+
+    for group in groups.0 {
+        let mut snapshots: Vec<ForgetDecision> = group
+            .snapshots
+            .into_iter()
+            .map(|decision| ForgetDecision {
+                snapshot: decision.snapshot,
+                keep: decision.keep,
+                reasons: decision.reasons,
+            })
+            .collect();
+        snapshots.sort_by_key(|decision| decision.snapshot.time);
+
+        let title = if group.group.is_empty() {
+            "all snapshots".to_string()
+        } else {
+            group.group.to_string()
+        };
+
+        // A policy that keeps nothing at all is far more likely a mistake (a `--keep-tag` nobody uses) than
+        // the intention; restic refuses this as well.
+        if !snapshots.is_empty() && snapshots.iter().all(|decision| !decision.keep) {
+            bail!(
+                "This policy would remove every snapshot of {title}. Refusing: if that is really what you want, pass the snapshot ids to `r2-d2 forget`."
+            );
+        }
+
+        plan.groups.push(ForgetGroupPlan { title, snapshots });
+    }
+
+    plan.groups.sort_by(|a, b| a.title.cmp(&b.title));
+
+    Ok(plan)
+}
+
+/// Whether `text` could be (the start of) a snapshot id, as opposed to `latest` or a typo.
+fn is_snapshot_id(text: &str) -> bool {
+    !text.is_empty() && text.chars().all(|character| character.is_ascii_hexdigit())
+}
+
+/// Remove snapshots, either the given ones or whatever the keep policy does not want to keep.
+///
+/// The plan is made first. `confirm` then gets to see it and may veto it; it is only called when there is
+/// something to remove, and never for dry runs. Removing a snapshot does not free any storage by itself,
+/// that is what [`prune`] (or `request.prune`) is for.
+pub fn forget(
+    repo: ResticRepository,
+    request: &ForgetRequest,
+    confirm: impl FnOnce(&ForgetPlan) -> bool,
+) -> anyhow::Result<ForgetOutcome> {
+    let repo = open_repository(repo)?;
+    let plan = forget_plan(&repo, request)?;
+    let remove = plan.remove_ids();
+
+    if request.dry_run {
+        // what a prune would do if these snapshots were gone
+        let prune = request
+            .prune
+            .as_ref()
+            .map(|prune| {
+                let mut prune = prune.clone();
+                prune.dry_run = true;
+                prune_open(&repo, &prune, &remove)
+            })
+            .transpose()?;
+
+        return Ok(ForgetOutcome {
+            plan,
+            removed: false,
+            prune,
+        });
+    }
+
+    if remove.is_empty() || !confirm(&plan) {
+        return Ok(ForgetOutcome {
+            plan,
+            removed: false,
+            prune: None,
+        });
+    }
+
+    repo.delete_snapshots(&remove)
+        .context("Could not remove the snapshots")?;
+
+    let prune = request
+        .prune
+        .as_ref()
+        .map(|prune| prune_open(&repo, prune, &[]))
+        .transpose()?;
+
+    Ok(ForgetOutcome {
+        plan,
+        removed: true,
+        prune,
+    })
+}
+
+#[derive(Debug, Clone, Default, Eq, PartialEq)]
+pub struct PruneRequest {
+    /// Only work out what would happen.
+    pub dry_run: bool,
+    /// Delete unused pack files right away instead of marking them first, see [`prune`].
+    pub instant_delete: bool,
+    /// How much unused data may stay behind in packs that are still partly in use: a percentage of the
+    /// repository size (`5%`, the default), a size (`500MB`) or `unlimited`.
+    pub max_unused: Option<String>,
+    /// How much data may be rewritten to get there: `10%` (the default), a size or `unlimited`.
+    pub max_repack: Option<String>,
+}
+
+/// What a prune did (or, for a dry run, would do). Sizes are in bytes.
+#[derive(Debug, Clone, Copy, Default, Eq, PartialEq)]
+pub struct PruneSummary {
+    pub dry_run: bool,
+    pub instant_delete: bool,
+    /// Data in the repository before the prune.
+    pub total: u64,
+    /// The part of that which no snapshot uses anymore.
+    pub unused: u64,
+    /// Unused data this prune drops (its pack files are removed, or marked for removal).
+    pub dropped: u64,
+    /// Unused data that stays, because repacking for it is not worth it (see `max_unused`).
+    pub unused_after: u64,
+    /// Data that is still in use and gets rewritten into new pack files.
+    pub repacked: u64,
+    /// Pack files deleted by this prune, and their size.
+    pub packs_deleted: u64,
+    pub size_deleted: u64,
+    /// Pack files that are (now) marked for removal; a later prune deletes them.
+    pub packs_marked: u64,
+    pub size_marked: u64,
+}
+
+/// Packs marked for removal are only deleted by a prune that runs at least this much later.
+pub const PRUNE_KEEP_MARKED_HOURS: u64 = 23;
+
+fn prune_open(
+    repo: &OpenRepository,
+    request: &PruneRequest,
+    ignore_snapshots: &[SnapshotId],
+) -> anyhow::Result<PruneSummary> {
+    let limit = |name: &str, value: &Option<String>| {
+        value
+            .as_deref()
+            .map(|value| {
+                value.trim().parse::<LimitOption>().map_err(|_| {
+                    anyhow!(
+                        "`{value}` is not a valid --{name}: use a percentage (`5%`), a size (`500MB`) or `unlimited`."
+                    )
+                })
+            })
+            .transpose()
+    };
+
+    let mut options = PruneOptions::default()
+        .instant_delete(request.instant_delete)
+        .ignore_snaps(ignore_snapshots.to_vec());
+    if let Some(max_unused) = limit("max-unused", &request.max_unused)? {
+        options = options.max_unused(max_unused);
+    }
+    if let Some(max_repack) = limit("max-repack", &request.max_repack)? {
+        options = options.max_repack(max_repack);
+    }
+    options.keep_delete = Duration::from_secs(PRUNE_KEEP_MARKED_HOURS * 60 * 60).into();
+
+    let plan = repo
+        .prune_plan(&options)
+        .context("Could not work out what to prune")?;
+
+    let stats = &plan.stats;
+    let sizes = stats.size_sum();
+    // packs that were marked by an earlier prune: `remove` are due now, `keep` have to wait, and `recover`
+    // turned out to be needed after all
+    let (due, waiting) = (stats.packs_to_delete, stats.size_to_delete);
+    // packs that are not needed anymore as of this prune: fully unused, repacked, or not in any index
+    let fresh_packs = stats.packs.unused + stats.packs.repack + stats.packs_unref;
+    let fresh_size = sizes.remove + sizes.repack + stats.size_unref;
+
+    let mut summary = PruneSummary {
+        dry_run: request.dry_run,
+        instant_delete: request.instant_delete,
+        total: sizes.total(),
+        unused: sizes.unused,
+        dropped: sizes.remove + sizes.repackrm,
+        unused_after: sizes.unused_after_prune(),
+        repacked: sizes.repack - sizes.repackrm,
+        ..Default::default()
+    };
+
+    if request.instant_delete {
+        summary.packs_deleted = fresh_packs + due.remove + due.keep;
+        summary.size_deleted = fresh_size + waiting.remove + waiting.keep;
+    } else {
+        summary.packs_deleted = due.remove;
+        summary.size_deleted = waiting.remove;
+        summary.packs_marked = fresh_packs + due.keep;
+        summary.size_marked = fresh_size + waiting.keep;
+    }
+
+    if !request.dry_run {
+        repo.prune(&options, plan).context("Prune failed")?;
+    }
+
+    Ok(summary)
+}
+
+/// Remove data that no snapshot uses anymore (after `forget`, or left behind by an interrupted backup).
+///
+/// Pack files that are completely unused go away, and packs that are partly unused are rewritten when that
+/// is worth it. By default this happens in two steps, which is rustic's way of staying safe without locks:
+/// a pack is first only marked in the index, and deleted by a later prune (at least
+/// [`PRUNE_KEEP_MARKED_HOURS`] hours later). A backup that runs at the same time and still refers to such a
+/// pack is noticed by that later prune, which then keeps it. `instant_delete` skips the waiting; only use it
+/// when nothing else is writing to the repository.
+///
+/// Either way the repository stays a valid restic repository: restic ignores the marks and sees the waiting
+/// packs as unreferenced files.
+pub fn prune(
+    repo: ResticRepository,
+    request: &PruneRequest,
+) -> anyhow::Result<PruneSummary> {
+    prune_open(&open_repository(repo)?, request, &[])
+}
+
 /// Short, human friendly form of a snapshot id (like restic shows them).
 pub fn short_id(snapshot: &SnapshotFile) -> String {
     snapshot.id.to_hex().chars().take(8).collect()
@@ -627,6 +1166,7 @@ mod tests {
             exclude_files: vec![exclude_file.to_path_buf()],
             tags: vec!["test".to_string()],
             host: Some("testhost".to_string()),
+            time: None,
             dry_run: false,
         }
     }
@@ -1256,6 +1796,596 @@ mod tests {
                 .len(),
             0
         );
+    }
+
+    /// Back up `source` after writing `content` to its `data.txt`, as `host` at noon (UTC) on `day`.
+    fn backup_on(
+        repo_dir: &Path,
+        source: &Path,
+        host: &str,
+        day: &str,
+        tags: &[&str],
+        content: &str,
+    ) -> SnapshotFile {
+        write(&source.join("data.txt"), content);
+
+        let request = BackupRequest {
+            paths: vec![source.to_path_buf()],
+            tags: tags.iter().map(ToString::to_string).collect(),
+            host: Some(host.to_string()),
+            time: Some(format!("{day}T12:00:00+00:00")),
+            ..Default::default()
+        };
+
+        backup(repository(repo_dir, PASSWORD), &request).expect("backup")
+    }
+
+    fn remaining_ids(repo_dir: &Path) -> Vec<SnapshotId> {
+        snapshots(repository(repo_dir, PASSWORD))
+            .expect("list")
+            .iter()
+            .map(|snapshot| snapshot.id)
+            .collect()
+    }
+
+    fn keep_last(count: i32) -> ForgetRequest {
+        ForgetRequest {
+            keep: KeepPolicy {
+                last: Some(count),
+                ..Default::default()
+            },
+            ..Default::default()
+        }
+    }
+
+    /// Number of pack files in a repository directory.
+    fn pack_count(repo_dir: &Path) -> usize {
+        files_in(&repo_dir.join("data")).len()
+    }
+
+    fn restic_cli(
+        repo_dir: &Path,
+        args: &[&str],
+    ) -> Option<String> {
+        if Command::new("restic").arg("version").output().is_err() {
+            eprintln!("restic is not installed, skipping the compatibility check");
+            return None;
+        }
+
+        let output = Command::new("restic")
+            .arg("--repo")
+            .arg(repo_dir)
+            .arg("--no-cache")
+            .args(args)
+            .env("RESTIC_PASSWORD", PASSWORD)
+            .output()
+            .expect("restic runs");
+        assert!(
+            output.status.success(),
+            "restic {args:?} failed: {}\n{}",
+            String::from_utf8_lossy(&output.stderr),
+            String::from_utf8_lossy(&output.stdout)
+        );
+
+        Some(String::from_utf8_lossy(&output.stdout).into_owned())
+    }
+
+    #[test]
+    fn keep_durations_are_written_like_restic_does() {
+        const HOUR: u64 = 3600;
+        const DAY: u64 = 24 * HOUR;
+
+        let seconds = |text: &str| parse_keep_duration(text).expect(text).as_secs();
+
+        assert_eq!(seconds("12h"), 12 * HOUR);
+        assert_eq!(seconds("30d"), 30 * DAY);
+        assert_eq!(seconds("7d12h"), 7 * DAY + 12 * HOUR);
+        assert_eq!(seconds(" 1y "), 31_557_600);
+        assert_eq!(seconds("2m"), 2 * 2_630_016, "m means months");
+        assert_eq!(
+            seconds("1y5m7d2h"),
+            31_557_600 + 5 * 2_630_016 + 7 * DAY + 2 * HOUR
+        );
+
+        for invalid in [
+            "", "7", "d", "7x", "7d5", "1h7d", "7d7d", "-1d", "1.5d", "7 d", "1w",
+        ] {
+            let error = parse_keep_duration(invalid).expect_err(invalid);
+            assert!(error.to_string().contains("is not a duration"), "{error}");
+        }
+        assert!(parse_keep_duration("99999999999999999999y").is_err());
+    }
+
+    #[test]
+    fn filter_matches_on_host_path_and_tags() {
+        let snapshot: SnapshotFile = serde_json::from_str(
+            r#"{
+                "time": "2026-12-10T03:04:05+00:00",
+                "tree": "1111111111111111111111111111111111111111111111111111111111111111",
+                "paths": ["/home/user/project", "/etc/app"],
+                "hostname": "laptop",
+                "tags": ["nightly", "full"]
+            }"#,
+        )
+        .expect("valid snapshot");
+
+        let filter = |hosts: &[&str], paths: &[&str], tags: &[&str]| SnapshotFilter {
+            hosts: hosts.iter().map(ToString::to_string).collect(),
+            paths: paths.iter().map(ToString::to_string).collect(),
+            tags: tags.iter().map(ToString::to_string).collect(),
+        };
+
+        assert!(SnapshotFilter::default().is_empty());
+        assert!(SnapshotFilter::default().matches(&snapshot));
+
+        assert!(filter(&["laptop"], &[], &[]).matches(&snapshot));
+        assert!(filter(&["server", "laptop"], &[], &[]).matches(&snapshot));
+        assert!(!filter(&["server"], &[], &[]).matches(&snapshot));
+
+        assert!(filter(&[], &["/etc/app"], &[]).matches(&snapshot));
+        assert!(filter(&[], &["/etc/app", "/home/user/project"], &[]).matches(&snapshot));
+        assert!(
+            !filter(&[], &["/etc/app", "/var"], &[]).matches(&snapshot),
+            "all paths have to be part of the snapshot"
+        );
+        assert!(
+            !filter(&[], &["/home/user"], &[]).matches(&snapshot),
+            "a parent directory is another path"
+        );
+
+        assert!(filter(&[], &[], &["nightly"]).matches(&snapshot));
+        assert!(filter(&[], &[], &["full, nightly"]).matches(&snapshot));
+        assert!(!filter(&[], &[], &["nightly,weekly"]).matches(&snapshot));
+        assert!(
+            filter(&[], &[], &["nightly,weekly", "full"]).matches(&snapshot),
+            "one of the tag lists is enough"
+        );
+
+        assert!(!filter(&["laptop"], &["/var"], &["nightly"]).matches(&snapshot));
+        assert_eq!(
+            filter(&["a", "b"], &["/x"], &["t"]).describe(),
+            "host `a` or `b`, path `/x`, tag `t`"
+        );
+    }
+
+    #[test]
+    fn forget_keeps_the_last_snapshots_of_every_host() {
+        let repo_dir = tempfile::tempdir().expect("tempdir");
+        let source = tempfile::tempdir().expect("tempdir");
+        init_repository(repository(repo_dir.path(), PASSWORD)).expect("init");
+
+        let mut laptop = Vec::new();
+        for day in ["2026-01-01", "2026-01-02", "2026-01-03", "2026-01-04"] {
+            laptop.push(backup_on(repo_dir.path(), source.path(), "laptop", day, &[], day).id);
+        }
+        let server = backup_on(
+            repo_dir.path(),
+            source.path(),
+            "server",
+            "2025-06-01",
+            &[],
+            "old",
+        )
+        .id;
+
+        // a dry run only reports ...
+        let dry_run = ForgetRequest {
+            dry_run: true,
+            ..keep_last(2)
+        };
+        let outcome = forget(repository(repo_dir.path(), PASSWORD), &dry_run, |_| {
+            panic!("a dry run does not ask")
+        })
+        .expect("dry run");
+        assert!(!outcome.removed);
+        assert_eq!(outcome.plan.remove_ids(), vec![laptop[0], laptop[1]]);
+        assert_eq!(outcome.plan.keep_count(), 3);
+        assert_eq!(outcome.plan.groups.len(), 2, "one group per host");
+        assert!(outcome.plan.groups[0].title.contains("laptop"));
+        assert_eq!(
+            outcome.plan.groups[0]
+                .snapshots
+                .iter()
+                .map(|decision| (decision.keep, decision.reasons.join(",")))
+                .collect::<Vec<_>>(),
+            vec![
+                (false, String::new()),
+                (false, String::new()),
+                (true, "last".to_string()),
+                (true, "last".to_string()),
+            ],
+            "oldest first, with the reason for keeping"
+        );
+        assert_eq!(remaining_ids(repo_dir.path()).len(), 5);
+
+        // ... a declined confirmation removes nothing either ...
+        let outcome = forget(
+            repository(repo_dir.path(), PASSWORD),
+            &keep_last(2),
+            |plan| {
+                assert_eq!(plan.remove_count(), 2);
+                false
+            },
+        )
+        .expect("declined");
+        assert!(!outcome.removed);
+        assert_eq!(remaining_ids(repo_dir.path()).len(), 5);
+
+        // ... and the real thing removes exactly what was announced.
+        let outcome = forget(repository(repo_dir.path(), PASSWORD), &keep_last(2), |_| {
+            true
+        })
+        .expect("forget");
+        assert!(outcome.removed);
+        assert!(outcome.prune.is_none());
+
+        let remaining = remaining_ids(repo_dir.path());
+        assert_eq!(remaining.len(), 3);
+        assert!(
+            remaining.contains(&server),
+            "the only snapshot of a host stays"
+        );
+        assert!(remaining.contains(&laptop[2]) && remaining.contains(&laptop[3]));
+
+        // nothing left to do: the confirmation is not even asked
+        let outcome = forget(repository(repo_dir.path(), PASSWORD), &keep_last(2), |_| {
+            panic!("nothing to confirm")
+        })
+        .expect("second run");
+        assert!(!outcome.removed);
+        assert_eq!(outcome.plan.remove_count(), 0);
+    }
+
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn forget_policies_follow_time_tags_filters_and_groups() {
+        let repo_dir = tempfile::tempdir().expect("tempdir");
+        let source = tempfile::tempdir().expect("tempdir");
+        init_repository(repository(repo_dir.path(), PASSWORD)).expect("init");
+
+        let dir = repo_dir.path();
+        let src = source.path();
+        let important = backup_on(dir, src, "laptop", "2025-11-15", &["important"], "a").id;
+        let november = backup_on(dir, src, "laptop", "2025-11-30", &[], "b").id;
+        let december = backup_on(dir, src, "laptop", "2025-12-20", &[], "c").id;
+        let new_year = backup_on(dir, src, "laptop", "2026-01-01", &[], "d").id;
+        let latest = backup_on(dir, src, "laptop", "2026-01-02", &[], "e").id;
+        let server = backup_on(dir, src, "server", "2026-01-02", &[], "f").id;
+
+        let plan = |request: ForgetRequest| {
+            let request = ForgetRequest {
+                dry_run: true,
+                ..request
+            };
+            forget(repository(dir, PASSWORD), &request, |_| false).map(|outcome| outcome.plan)
+        };
+        let kept = |request: ForgetRequest| -> Vec<SnapshotId> {
+            let plan = plan(request).expect("plan");
+            let removed = plan.remove_ids();
+            // in backup order, which makes the expectations below easy to read
+            [important, november, december, new_year, latest, server]
+                .into_iter()
+                .filter(|id| {
+                    plan.groups
+                        .iter()
+                        .flat_map(|group| &group.snapshots)
+                        .any(|decision| decision.snapshot.id == *id)
+                        && !removed.contains(id)
+                })
+                .collect()
+        };
+        let policy = |keep: KeepPolicy| ForgetRequest {
+            keep,
+            filter: SnapshotFilter {
+                hosts: vec!["laptop".to_string()],
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+
+        // one per month, for the last three months that have a snapshot
+        assert_eq!(
+            kept(policy(KeepPolicy {
+                monthly: Some(3),
+                ..Default::default()
+            })),
+            vec![november, december, latest]
+        );
+
+        // within a period, counted back from the latest snapshot (not from today)
+        assert_eq!(
+            kept(policy(KeepPolicy {
+                within: Some("14d".to_string()),
+                ..Default::default()
+            })),
+            vec![december, new_year, latest]
+        );
+
+        // a tag is kept next to whatever else the policy keeps
+        assert_eq!(
+            kept(policy(KeepPolicy {
+                last: Some(1),
+                tags: vec!["important".to_string()],
+                ..Default::default()
+            })),
+            vec![important, latest]
+        );
+
+        // -1 keeps everything
+        assert_eq!(
+            kept(policy(KeepPolicy {
+                daily: Some(-1),
+                ..Default::default()
+            }))
+            .len(),
+            5
+        );
+
+        // the server snapshot was not part of any of this; without the filter it is, as its own group ...
+        assert_eq!(kept(keep_last(1)), vec![latest, server]);
+
+        // ... unless everything is thrown into one group (the two newest are equally old; the tie goes to the
+        // one rustic sorts last, which is not what this test is about)
+        let one_group = kept(ForgetRequest {
+            group_by: Some(String::new()),
+            ..keep_last(1)
+        });
+        assert_eq!(one_group.len(), 1);
+        assert!(one_group[0] == latest || one_group[0] == server);
+
+        // mistakes are refused
+        let error = |request: ForgetRequest| plan(request).expect_err("refused").to_string();
+
+        assert!(error(ForgetRequest::default()).contains("Nothing to forget"));
+        assert!(
+            error(policy(KeepPolicy {
+                tags: vec!["no-such-tag".to_string()],
+                ..Default::default()
+            }))
+            .contains("would remove every snapshot"),
+        );
+        assert!(
+            error(ForgetRequest {
+                group_by: Some("colour".to_string()),
+                ..keep_last(1)
+            })
+            .contains("not a valid --group-by")
+        );
+        assert!(
+            format!(
+                "{:#}",
+                plan(policy(KeepPolicy {
+                    within: Some("soon".to_string()),
+                    ..Default::default()
+                }))
+                .expect_err("refused")
+            )
+            .contains("--keep-within")
+        );
+        assert!(
+            error(policy(KeepPolicy {
+                last: Some(-5),
+                ..Default::default()
+            }))
+            .contains("--keep-last -5")
+        );
+
+        assert_eq!(remaining_ids(dir).len(), 6, "all of that was planning only");
+    }
+
+    #[test]
+    fn forget_by_id_removes_exactly_those_snapshots() {
+        let repo_dir = tempfile::tempdir().expect("tempdir");
+        let source = tempfile::tempdir().expect("tempdir");
+        init_repository(repository(repo_dir.path(), PASSWORD)).expect("init");
+
+        let first = backup_on(repo_dir.path(), source.path(), "h", "2026-01-01", &[], "1").id;
+        let second = backup_on(repo_dir.path(), source.path(), "h", "2026-01-02", &[], "2").id;
+        let third = backup_on(repo_dir.path(), source.path(), "h", "2026-01-03", &[], "3").id;
+
+        let by_ids = |ids: &[&str]| ForgetRequest {
+            ids: ids.iter().map(ToString::to_string).collect(),
+            ..Default::default()
+        };
+        let refused = |request: ForgetRequest| {
+            forget(repository(repo_dir.path(), PASSWORD), &request, |_| true)
+                .expect_err("refused")
+                .to_string()
+        };
+
+        assert!(refused(by_ids(&["latest"])).contains("is not a snapshot id"));
+        assert!(refused(by_ids(&["ffffffffffff"])).contains("Could not find"));
+        assert!(
+            refused(ForgetRequest {
+                ids: vec![first.to_hex().to_string()],
+                ..keep_last(1)
+            })
+            .contains("not both")
+        );
+        assert_eq!(remaining_ids(repo_dir.path()).len(), 3);
+
+        // a short id and a full one; the newest snapshot may go as well when it is named
+        let short: String = first.to_hex().chars().take(8).collect();
+        let outcome = forget(
+            repository(repo_dir.path(), PASSWORD),
+            &by_ids(&[&short, third.to_hex().as_str()]),
+            |plan| {
+                assert_eq!(plan.remove_ids(), vec![first, third]);
+                true
+            },
+        )
+        .expect("forget");
+
+        assert!(outcome.removed);
+        assert_eq!(remaining_ids(repo_dir.path()), vec![second]);
+    }
+
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn prune_gives_storage_back_and_restic_still_reads_the_repository() {
+        let repo_dir = tempfile::tempdir().expect("tempdir");
+        let source = tempfile::tempdir().expect("tempdir");
+        let scratch = tempfile::tempdir().expect("tempdir");
+        init_repository(repository(repo_dir.path(), PASSWORD)).expect("init");
+
+        let dir = repo_dir.path();
+        // every snapshot brings its own, incompressible data
+        let noise = |seed: &str| -> String {
+            (0..4000)
+                .map(|_| rustic_core::Id::random().to_hex().to_string())
+                .collect::<String>()
+                + seed
+        };
+        let (old_content, new_content) = (noise("old"), noise("new"));
+        backup_on(dir, source.path(), "h", "2026-01-01", &[], &old_content);
+        backup_on(dir, source.path(), "h", "2026-01-02", &[], &noise("middle"));
+        let newest = backup_on(dir, source.path(), "h", "2026-01-03", &[], &new_content);
+
+        // nothing is unused yet
+        let summary = prune(repository(dir, PASSWORD), &PruneRequest::default()).expect("prune");
+        assert_eq!(
+            (summary.unused, summary.packs_deleted, summary.packs_marked),
+            (0, 0, 0)
+        );
+        let packs_before = pack_count(dir);
+
+        // `forget --prune --dry-run` already knows what a prune would free, without touching anything
+        let with_prune = |dry_run: bool| ForgetRequest {
+            dry_run,
+            prune: Some(PruneRequest::default()),
+            ..keep_last(1)
+        };
+        let outcome =
+            forget(repository(dir, PASSWORD), &with_prune(true), |_| true).expect("dry run");
+        let planned = outcome.prune.expect("prune was planned");
+        assert!(planned.dry_run);
+        assert!(planned.unused > 100_000, "{planned:?}");
+        assert_eq!(planned.dropped, planned.unused);
+        assert!(planned.packs_marked >= 2, "{planned:?}");
+        assert_eq!(planned.packs_deleted, 0);
+        assert_eq!(remaining_ids(dir).len(), 3);
+        assert_eq!(pack_count(dir), packs_before);
+
+        // the real run marks the packs of the two forgotten snapshots, but leaves the files for now
+        let outcome =
+            forget(repository(dir, PASSWORD), &with_prune(false), |_| true).expect("forget");
+        let marked = outcome.prune.expect("pruned");
+        assert!(outcome.removed);
+        assert_eq!(
+            (marked.packs_marked, marked.size_marked, marked.dropped),
+            (planned.packs_marked, planned.size_marked, planned.dropped),
+            "the dry run told the truth"
+        );
+        assert_eq!(remaining_ids(dir), vec![newest.id]);
+        assert_eq!(pack_count(dir), packs_before);
+
+        // restic is fine with a repository in that state
+        restic_cli(dir, &["check", "--read-data"]);
+
+        // pruning again right away changes nothing: the marked packs have to wait
+        let again = prune(repository(dir, PASSWORD), &PruneRequest::default()).expect("prune");
+        assert_eq!(again.packs_deleted, 0);
+        assert_eq!(again.packs_marked, marked.packs_marked);
+        assert_eq!(pack_count(dir), packs_before);
+
+        // unless they are deleted on request
+        let instant = PruneRequest {
+            instant_delete: true,
+            ..Default::default()
+        };
+        let dry_run = prune(
+            repository(dir, PASSWORD),
+            &PruneRequest {
+                dry_run: true,
+                ..instant.clone()
+            },
+        )
+        .expect("dry run");
+        assert_eq!(dry_run.packs_deleted, marked.packs_marked);
+        assert_eq!(pack_count(dir), packs_before);
+
+        let deleted = prune(repository(dir, PASSWORD), &instant).expect("prune");
+        assert_eq!(deleted.packs_deleted, marked.packs_marked);
+        assert!(deleted.size_deleted > 100_000, "{deleted:?}");
+        assert_eq!(deleted.packs_marked, 0);
+        assert_eq!(
+            pack_count(dir) as u64,
+            packs_before as u64 - deleted.packs_deleted,
+            "the files are really gone"
+        );
+
+        // what is left is a healthy repository, for restic ...
+        if let Some(listed) = restic_cli(dir, &["snapshots", "--json"]) {
+            let listed: serde_json::Value = serde_json::from_str(&listed).expect("json");
+            assert_eq!(listed.as_array().expect("array").len(), 1);
+            assert_eq!(listed[0]["id"], newest.id.to_hex().as_str());
+        }
+        restic_cli(dir, &["check", "--read-data"]);
+
+        // ... and for us: the remaining snapshot restores completely
+        let target = scratch.path().join("restored");
+        restore(
+            repository(dir, PASSWORD),
+            &restore_request(Some(&target)),
+            |_, _| true,
+        )
+        .expect("restore");
+        let restored_root = target.join(
+            source
+                .path()
+                .canonicalize()
+                .expect("canonical")
+                .strip_prefix("/")
+                .expect("absolute"),
+        );
+        assert_eq!(
+            fs::read_to_string(restored_root.join("data.txt")).expect("restored"),
+            new_content
+        );
+
+        // invalid limits are reported before anything happens
+        let error = prune(
+            repository(dir, PASSWORD),
+            &PruneRequest {
+                max_unused: Some("lots".to_string()),
+                ..Default::default()
+            },
+        )
+        .expect_err("refused");
+        assert!(
+            error.to_string().contains("not a valid --max-unused"),
+            "{error}"
+        );
+    }
+
+    #[test]
+    fn restic_and_r2d2_prune_each_others_leftovers() {
+        let repo_dir = tempfile::tempdir().expect("tempdir");
+        let source = tempfile::tempdir().expect("tempdir");
+        init_repository(repository(repo_dir.path(), PASSWORD)).expect("init");
+        let dir = repo_dir.path();
+
+        backup_on(dir, source.path(), "h", "2026-01-01", &[], "one");
+        backup_on(dir, source.path(), "h", "2026-01-02", &[], "two");
+        let newest = backup_on(dir, source.path(), "h", "2026-01-03", &[], "three");
+
+        let request = ForgetRequest {
+            prune: Some(PruneRequest::default()),
+            ..keep_last(1)
+        };
+        forget(repository(dir, PASSWORD), &request, |_| true).expect("forget");
+
+        // restic's own prune cleans up the packs we only marked ...
+        if restic_cli(dir, &["prune"]).is_none() {
+            return;
+        }
+        restic_cli(dir, &["check", "--read-data"]);
+
+        // ... and we are fine with what restic left behind
+        let summary = prune(repository(dir, PASSWORD), &PruneRequest::default()).expect("prune");
+        assert_eq!(summary.packs_deleted, 0);
+        assert_eq!(remaining_ids(dir), vec![newest.id]);
+        restic_cli(dir, &["check", "--read-data"]);
     }
 
     /// The repository has to stay readable by the real restic. Skipped when restic is not installed.

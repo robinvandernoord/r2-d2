@@ -9,6 +9,8 @@ r2-d2 init                      # set up the config, the bucket and the restic r
 r2-d2 backup                    # back up the current directory
 r2-d2 snapshots                 # list what is in the repository
 r2-d2 restore                   # restore the latest snapshot to where it came from
+r2-d2 forget --keep-daily 7     # remove old snapshots by a retention policy
+r2-d2 prune                     # remove the data that no snapshot uses anymore
 ```
 
 The repository in the bucket is a regular [restic](https://restic.net) repository (written through
@@ -31,11 +33,11 @@ Later sources overwrite earlier ones:
 | `R2_ACCESS_KEY_ID`     | reading and writing data   | S3 credentials of an R2 API token                                 |
 | `R2_SECRET_ACCESS_KEY` | reading and writing data   |                                                                   |
 | `R2_BUCKET`            | reading and writing data   | bucket that holds the restic repository                           |
-| `R2_REPO_PASSWORD`     | backup, restore, snapshots | encrypts the repository; without it the backups can not be read   |
+| `R2_REPO_PASSWORD`     | everything in the repo     | encrypts the repository; without it the backups can not be read   |
 | `R2_ENDPOINT`          | optional                   | other S3-compatible service instead of R2                         |
 | `R2_REGION`            | optional                   | S3 region, defaults to `auto`                                     |
 
-`backup`, `restore` and `snapshots` only need the S3 credentials, the bucket and the repository password.
+`backup`, `restore`, `snapshots`, `forget` and `prune` only need the S3 credentials, the bucket and the repository password.
 When something is missing, the error lists the missing keys and the places that were searched.
 
 ### init
@@ -70,7 +72,8 @@ A bucket that already exists is never changed.
 ### backup
 
 ```bash
-r2-d2 backup [PATH]... [--exclude PATTERN]... [--exclude-file FILE]... [--tag TAG]... [--dry-run]
+r2-d2 backup [PATH]... [--exclude PATTERN]... [--exclude-file FILE]... [--tag TAG]... [--host HOST]
+             [--time TIME] [--dry-run]
 ```
 
 Without paths the current directory is backed up. Every run creates a snapshot; data that is already in the
@@ -80,6 +83,9 @@ Exclude patterns work like restic's: `*.log` and `node_modules` match at any dep
 and `/absolute/path` matches only that path. `--exclude-file` reads one pattern per line (`#` for comments).
 A `.r2ignore` file in a backed-up directory works like a `.gitignore` for that directory; use that when you
 need `!pattern` to re-include something, the exclude options refuse such patterns.
+
+`--time 2026-01-31T12:00:00+01:00` stores that time in the snapshot instead of now, for backups of data
+that was collected earlier.
 
 ### snapshots
 
@@ -108,6 +114,59 @@ Some situations are refused instead of guessed at: when a path from the snapshot
 on disk (the restore would write to wherever it points), or when a file became a directory or the other way
 around. A snapshot from another machine is only restored to the original paths after confirmation.
 
+### forget
+
+```bash
+r2-d2 forget --keep-last N --keep-daily N ... [--host HOST] [--path PATH] [--tag TAG] [--prune] [--dry-run] [--yes]
+r2-d2 forget SNAPSHOT... [--prune] [--dry-run] [--yes]
+```
+
+Removes snapshots, either the ones you name by (the start of) their ID, or everything a retention policy
+does not want to keep. The policy options are restic's:
+
+| Option                                             | Keeps                                                     |
+|----------------------------------------------------|-----------------------------------------------------------|
+| `--keep-last N` (`-l`)                             | the last N snapshots                                      |
+| `--keep-hourly N` (`-H`), `--keep-daily N` (`-d`), `--keep-weekly N` (`-w`), `--keep-monthly N` (`-m`), `--keep-yearly N` | the last snapshot of each of the last N hours, days, ... that have one |
+| `--keep-within DURATION`                           | everything newer than e.g. `1y5m7d2h` or `30d`            |
+| `--keep-within-hourly DURATION`, `-daily`, `-weekly`, `-monthly`, `-yearly` | hourly, daily, ... snapshots newer than that |
+| `--keep-tag TAG[,TAG]`                             | snapshots with all of these tags                          |
+
+A snapshot is kept when at least one option wants it; `N` can be `-1` for "all of them". Durations count
+back from the newest snapshot, not from today, and are written like restic's (`y`, `m` for months, `d`,
+`h`), where a month is 30.44 days and a year 365.25 days.
+
+The policy is applied to each group of snapshots with the same host and paths, so the backups of one
+machine or project never push out those of another (`--group-by host`, `paths`, `tags` or `''` changes
+that). `--host`, `--path` and `--tag` limit which snapshots are looked at in the first place; the rest is
+neither listed nor removed.
+
+Before anything is removed the plan is shown, with the reason every kept snapshot is kept, and you are asked
+to confirm; `--yes` skips the question (needed in scripts: without a terminal the answer is no) and
+`--dry-run` only shows the plan. A policy that would remove every snapshot of a group is refused.
+
+Forgetting a snapshot removes only the snapshot itself. The data stays in the bucket until a prune:
+`--prune` does that right away, and takes the same options as `r2-d2 prune`.
+
+### prune
+
+```bash
+r2-d2 prune [--dry-run] [--instant-delete] [--max-unused LIMIT] [--max-repack LIMIT]
+```
+
+Removes the data that no snapshot uses anymore. Pack files that are completely unused go away, packs that
+are partly unused are rewritten when that is worth it (`--max-unused`, default `5%` of the repository, is
+what may stay behind; `--max-repack`, default `10%`, is how much may be rewritten for it).
+
+By default this takes two prunes: the first one marks the unused pack files in the index, and a prune at
+least 23 hours later deletes them. That is how rustic stays safe without locking the repository: a backup
+that was running during the first prune and still used one of those packs is noticed by the second one,
+which then keeps the pack. For a nightly `r2-d2 forget ... --prune --yes` this works out by itself, one
+night behind. `--instant-delete` deletes right away; only use it when you are sure no backup is running.
+
+Both ways leave a valid restic repository: `restic check` passes in between (restic ignores the marks), and
+`restic prune` may be used on the same bucket as well.
+
 ## Development
 
 ```bash
@@ -117,4 +176,9 @@ cargo clippy --all-targets
 ```
 
 The tests run the real backup and restore code against a repository in a temp directory.
-`scripts/s3-roundtrip.sh` runs the complete CLI against a throwaway S3 server in Docker, no R2 account needed.
+The scripts in `scripts/` run the installed CLI against a throwaway S3 server in Docker, no R2 account
+needed:
+
+- `scripts/s3-roundtrip.sh`: init, backup, snapshots, restore, and the restic CLI reading the result
+- `scripts/s3-bucket-creation.sh`: bucket creation in `init`
+- `scripts/s3-forget-prune.sh`: forget and prune, with `restic check --read-data` after every step
