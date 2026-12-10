@@ -8,6 +8,7 @@ use futures::FutureExt;
 use pyo3::exceptions::{PyRuntimeError, PyValueError};
 use pyo3::prelude::PyModule;
 use pyo3::{IntoPy, PyAny, PyObject, PyResult, Python, prelude as pyo};
+use resolve_path::PathResolveExt;
 use std::future::Future;
 use std::panic::AssertUnwindSafe;
 use std::process::exit;
@@ -22,6 +23,8 @@ pub mod r2_purge;
 pub mod r2_upload;
 
 mod config;
+mod logging;
+pub mod restic;
 pub mod rustic_backends;
 mod rustic_progress;
 
@@ -65,6 +68,9 @@ async fn async_main_rs() -> anyhow::Result<i32> {
     // skip first (`python r2d2 subcommand` -> `r2d2 subcommand`):
 
     let args = Args::parse_from(env::args().skip(1));
+
+    logging::init(args.verbose);
+    config::set_config_override(args.config.as_ref().map(|path| path.resolve().into_owned()));
 
     let exit_code = if let Some(generator) = args.generator {
         let mut cmd = Args::command();

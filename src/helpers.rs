@@ -192,3 +192,19 @@ pub fn mask_secret_with_options<S: AsRef<str>>(
 pub fn mask_secret<S: AsRef<str>>(existing: S) -> String {
     mask_secret_with_options(existing, Default::default())
 }
+
+/// Run blocking (rustic) code on tokio's blocking thread pool, so the async workers stay free.
+pub async fn run_blocking<T: Send + 'static>(
+    task: impl FnOnce() -> anyhow::Result<T> + Send + 'static
+) -> anyhow::Result<T> {
+    tokio::task::spawn_blocking(task)
+        .await
+        .map_err(|err| anyhow::anyhow!("Background task failed: {err}"))?
+}
+
+/// Format a number of bytes for humans, e.g. `1.50 MB`.
+pub fn human_bytes(bytes: u64) -> String {
+    let byte = byte_unit::Byte::from_u64(bytes).get_appropriate_unit(byte_unit::UnitType::Decimal);
+
+    format!("{byte:#.2}")
+}

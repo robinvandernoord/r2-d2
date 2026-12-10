@@ -1,14 +1,14 @@
-#![expect(dead_code, reason = "This file is a work in progress")]
-
 use crate::cli::{InitOptions, Process};
 use crate::commands::wipe::do_confirm_with_initial;
-use crate::config::{prompt_account_config, prompt_bucket_config};
-use crate::r2::{R2D2, ResticRepository};
-use anyhow::bail;
+use crate::config::{prompt_account_config, prompt_bucket_config, write_env_file};
+use crate::helpers::run_blocking;
+use crate::r2::{ConfigSources, R2D2, R2D2Builder, Requirements};
+use crate::restic::init_repository;
+use anyhow::{Context, anyhow, bail};
 use reqwest::header::{HeaderMap, HeaderName, HeaderValue};
-use rustic_core::{BackupOptions, ConfigOptions, KeyOptions, PathList, SnapshotOptions};
 use serde::Serialize;
 use serde_json::Value;
+use std::path::Path;
 
 /// Convert any `Serialize` struct into a `HeaderMap`
 /// using Serde's default serialization rules.
@@ -67,48 +67,6 @@ impl Into<HeaderMap> for CreateBucketHeaders {
     }
 }
 
-pub fn init_repo(repo: ResticRepository) -> anyhow::Result<()> {
-    let key_opts = KeyOptions::default();
-    let config_opts = ConfigOptions::default();
-    repo.init(&key_opts, &config_opts)?;
-
-    Ok(())
-}
-
-fn create_snapshot(repo: ResticRepository) -> anyhow::Result<()> {
-    // Turn repository state to indexed (for backup):
-    let repo = repo.open()?.to_indexed_ids()?;
-
-    // Pre-define the snapshot-to-backup
-    let snap = SnapshotOptions::default()
-        .add_tags("tag1,tag2")?
-        .to_snapshot()?;
-
-    // Specify backup options and source
-    let backup_opts = BackupOptions::default();
-
-    // use - for stdin
-    let source = PathList::from_string("src")?.sanitize()?;
-
-    // run the backup and return the snapshot pointing to the backup'ed data.
-    let snap = repo.backup(&backup_opts, &source, snap)?;
-
-    dbg!(snap.time);
-
-    Ok(())
-}
-
-fn get_snapshots(repo: ResticRepository) -> anyhow::Result<()> {
-    let repo = repo.open()?;
-
-    // Get all snapshots from the repository
-    let snaps = repo.get_all_snapshots()?;
-
-    dbg!(snaps.len());
-
-    Ok(())
-}
-
 #[expect(
     clippy::ptr_arg,
     reason = "compatibility with clicklack validate_interactively"
@@ -154,105 +112,165 @@ pub fn prompt_bucket_name(default: Option<&str>) -> anyhow::Result<String> {
     Ok(value)
 }
 
+/// Make sure the bucket is there: create it on Cloudflare if needed (and allowed),
+/// for other S3-compatible services just verify that it can be reached.
 async fn ensure_bucket_ready(
     r2: &R2D2,
-    yes: bool,
-    no: bool,
+    options: &InitOptions,
 ) -> anyhow::Result<()> {
-    let bucket = r2.bucket_or_default();
-    if bucket.is_empty() || !r2.bucket_exists(None).await? {
-        if yes || no {
-            bail!("Bucket does not exist and non-interactive mode is enabled.");
-        }
-        if do_confirm_with_initial("Bucket not found. Create it now?", false, false, true) {
-            r2.create_bucket_py(&bucket, Default::default()).await?;
-        }
+    let bucket = r2.bucket_or(&None)?;
+
+    if !r2.is_cloudflare() {
+        // creating buckets goes through the Cloudflare API, which other providers do not have
+        return r2
+            .clone()
+            .into_opendal_operator()?
+            .check()
+            .await
+            .with_context(|| {
+                format!(
+                    "Bucket `{bucket}` could not be accessed. On a custom `R2_ENDPOINT` the bucket has to exist already."
+                )
+            });
     }
+
+    validate_bucket_name(&bucket)
+        .map_err(|msg| anyhow!("Invalid bucket name `{bucket}`: {msg}"))?;
+
+    if !r2.has_api_access() {
+        bail!(
+            "`R2_ACCOUNT_ID` and `R2_API_TOKEN` are needed to check and create buckets on Cloudflare."
+        );
+    }
+
+    if r2
+        .bucket_exists(None)
+        .await
+        .context("Could not check whether the bucket exists")?
+    {
+        return Ok(());
+    }
+
+    let create = options.no_interaction
+        || do_confirm_with_initial(
+            format!("Bucket `{bucket}` not found. Create it now?"),
+            options.yes,
+            options.no,
+            true,
+        );
+
+    if !create {
+        bail!("Bucket `{bucket}` does not exist, so there is nothing to initialize.");
+    }
+
+    r2.create_bucket_py(&bucket, None)
+        .await
+        .with_context(|| format!("Could not create bucket `{bucket}`"))?;
+    println!("Bucket `{bucket}` created.");
+
     Ok(())
 }
 
-async fn get_r2_config(
-    yes: bool,
-    no: bool,
-    cli_bucket: Option<String>,
-) -> anyhow::Result<R2D2> {
-    let mut r2 = R2D2::guess()?;
-
-    // Bucket name is asked at most once here, only if still missing and CLI not provided
-    if r2.bucket.is_none() {
-        if let Some(bucket) = cli_bucket {
-            r2.set_bucket(Some(bucket));
-        } else {
-            if yes || no {
-                bail!("No bucket specified in config files or --bucket, exiting");
-            }
-            let bucket = prompt_bucket_name(None)?;
-            r2.set_bucket(Some(bucket));
-        }
-    } else if cli_bucket.is_some() {
-        r2.set_bucket(cli_bucket);
-    }
-
-    ensure_bucket_ready(&r2, yes, no).await?;
-    Ok(r2)
+fn config_sources(options: &InitOptions) -> ConfigSources {
+    ConfigSources::discover().with_override("R2_BUCKET", options.bucket.as_deref())
 }
 
-async fn init_r2_config(cli_bucket: Option<String>) -> anyhow::Result<R2D2> {
-    // Account section (collect + save)
-    prompt_account_config().await?;
-
-    // Bucket section (collect + save; returns the chosen bucket)
-    let chosen_bucket = prompt_bucket_config(cli_bucket).await?;
-
-    // Build R2D2 from fresh config and set bucket once
-    let mut r2 = R2D2::guess()?;
-    r2.set_bucket(Some(chosen_bucket));
-
-    // Final existence/create step
-    ensure_bucket_ready(&r2, false, false).await?;
-
-    Ok(r2)
-}
-
-async fn get_or_init_r2_config(
-    yes: bool,
-    no: bool,
-    cli_bucket: Option<String>,
-) -> anyhow::Result<R2D2> {
-    // Try to load existing config first
-
-    if let Ok(r2) = get_r2_config(yes, no, cli_bucket.clone()).await {
-        Ok(r2)
+/// What `init` needs: the Cloudflare API is only involved when no custom endpoint is configured.
+const fn requirements(settings: &R2D2Builder) -> Requirements {
+    if settings.has_custom_endpoint() {
+        Requirements::REPOSITORY
     } else {
-        // No config found -> interactive bootstrap
-        if yes || no {
-            bail!(
-                "No R2 configuration found and running non-interactively. Re-run without --yes/--no to configure interactively."
-            );
-        }
-
-        init_r2_config(cli_bucket).await
+        Requirements::ALL
     }
+}
+
+/// Interactive setup: ask for whatever is needed and store it in the config files the user picks.
+async fn prompt_config(
+    options: &InitOptions,
+    sources: &ConfigSources,
+    settings: &R2D2Builder,
+) -> anyhow::Result<()> {
+    // Account section (collect + save); not relevant for other S3-compatible services
+    if !settings.has_custom_endpoint() {
+        prompt_account_config().await?;
+    }
+
+    // Settings like a custom endpoint may so far only exist in the environment; store those next to the
+    // bucket, otherwise the result of this setup would only work in the current shell.
+    let mut extra = settings.unsaved_project_settings(&R2D2Builder::from_files(sources)?);
+    extra.remove("R2_BUCKET"); // asked for below
+
+    // Bucket section (collect + save)
+    prompt_bucket_config(options.bucket.clone(), settings.has_repo_password(), extra).await?;
+
+    Ok(())
+}
+
+/// Load the config; when it is incomplete, either ask for the rest or (with `--no-interaction`) give up.
+async fn get_or_init_r2_config(options: &InitOptions) -> anyhow::Result<R2D2> {
+    let sources = config_sources(options);
+    let settings = R2D2Builder::from_sources(&sources)?;
+
+    if !settings.missing(requirements(&settings)).is_empty() && !options.no_interaction {
+        cliclack::intro("r2-d2 init")?;
+        prompt_config(options, &sources, &settings).await?;
+        cliclack::outro("Configuration saved.")?;
+    }
+
+    // (re)load: this also produces the error listing what is still missing
+    let sources = config_sources(options);
+    let settings = R2D2Builder::from_sources(&sources)?;
+
+    R2D2::from_sources(&sources, requirements(&settings))
+}
+
+/// Without prompts there is no moment to pick a config location, so use the default project file:
+/// create `./.r2` when the project has none yet. Only non-secret settings that are not stored in
+/// another config file end up in it; credentials from the environment are never written to disk.
+async fn create_project_config(options: &InitOptions) -> anyhow::Result<()> {
+    let project_file = Path::new(".r2");
+    let sources = config_sources(options);
+
+    if sources.explicit.is_some() || project_file.exists() {
+        return Ok(());
+    }
+
+    let stored = R2D2Builder::from_files(&sources)?;
+    let wanted = R2D2Builder::from_sources(&sources)?;
+    let unsaved = wanted.unsaved_project_settings(&stored);
+
+    if !unsaved.is_empty() {
+        write_env_file(project_file, &unsaved).await?;
+        println!(
+            "Created ./.r2 ({}).",
+            unsaved.keys().cloned().collect::<Vec<_>>().join(", ")
+        );
+    }
+
+    Ok(())
 }
 
 impl Process for InitOptions {
     async fn process(self) -> anyhow::Result<i32> {
-        // Single clean interface to obtain configured R2D2, including bucket handling
-        let r2 = get_or_init_r2_config(self.yes, self.no, self.bucket.clone()).await?;
+        // 1. configuration (interactive unless everything is there already)
+        let r2 = get_or_init_r2_config(&self).await?;
 
-        let repo = r2.into_rustic()?;
+        // 2. bucket
+        ensure_bucket_ready(&r2, &self).await?;
 
-        // Init repository
-        init_repo(repo)?;
+        if self.no_interaction {
+            create_project_config(&self).await?;
+        }
 
-        // Make snapshot
-        // create_snapshot(repo.clone())?;
+        // 3. restic repository
+        let bucket = r2.bucket_or_default();
+        let created = run_blocking(move || init_repository(r2.into_rustic()?)).await?;
 
-        // List snapshots
-        // get_snapshots(repo)?;
-
-        // Test Progressbar
-        // crate::rustic_progress::test_progressbar();
+        if created {
+            println!("Restic repository initialized in bucket `{bucket}`.");
+        } else {
+            println!("Bucket `{bucket}` already contains a restic repository, nothing to do.");
+        }
 
         Ok(0)
     }

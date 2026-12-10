@@ -35,6 +35,7 @@ tabled = { version = "0.20", features = ["ansi"] }
 byte-unit = "5.1"
 owo-colors = "4.0"
 anyhow = "1.0"
+log = "0.4"
 scopeguard = "1.2" # defer
 
 # aws:
@@ -54,6 +55,11 @@ typed-path = "0.11"
 toml = "0.9"
 cliclack = "0.3.6"
 
+[dev-dependencies]
+# local filesystem backend, to test the restic code paths without a bucket
+opendal = { version = "0.54", default-features = false, features = ["services-fs"] }
+tempfile = "3"
+
 [lints.clippy]
 # categories:
 pedantic = { level = "warn", priority = -1 }
@@ -70,3 +76,17 @@ multiple_crate_versions = "allow"
 missing_errors_doc = "allow"
 must_use_candidate = "allow"
 unused_self = "allow"
+
+# Key derivation (scrypt) is unbearably slow without optimizations: every repository open takes seconds in a
+# debug build, which mostly hurts the tests.
+[profile.dev.package.scrypt]
+opt-level = 3
+
+[profile.dev.package.salsa20]
+opt-level = 3
+
+[profile.dev.package.sha2]
+opt-level = 3
+
+[profile.dev.package.pbkdf2]
+opt-level = 3
