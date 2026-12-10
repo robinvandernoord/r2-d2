@@ -101,38 +101,48 @@ pub struct BackupRequest {
 /// - `/abs/path` only matches that exact absolute path.
 ///
 /// Returns `None` for blank lines and `#` comments (useful for exclude files).
-pub fn exclude_to_glob(pattern: &str) -> Option<String> {
+/// Negated patterns (`!keep.txt`, "do back this up after all") are refused: rustic's overrides have no
+/// equivalent, and guessing would silently leave files out of the backup.
+pub fn exclude_to_glob(pattern: &str) -> anyhow::Result<Option<String>> {
     let pattern = pattern.trim();
 
     if pattern.is_empty() || pattern.starts_with('#') {
-        return None;
+        return Ok(None);
     }
 
-    // rustic treats a bare glob as "only include this" and a `!glob` as "exclude this".
-    let pattern = pattern.strip_prefix('!').unwrap_or(pattern);
+    if pattern.starts_with('!') {
+        bail!(
+            "Exclude pattern `{pattern}` is not supported: patterns starting with `!` (re-include) can not be combined with excludes. Use a `{IGNORE_FILENAME}` file for that, it follows the .gitignore rules."
+        );
+    }
 
     let inner = pattern.trim_end_matches('/');
     let is_anchored = pattern.starts_with('/') || pattern.starts_with("**/");
 
+    // rustic treats a bare glob as "only include this" and a `!glob` as "exclude this".
     if !is_anchored && inner.contains('/') {
-        Some(format!("!**/{pattern}"))
+        Ok(Some(format!("!**/{pattern}")))
     } else {
-        Some(format!("!{pattern}"))
+        Ok(Some(format!("!{pattern}")))
     }
 }
 
 fn collect_exclude_globs(request: &BackupRequest) -> anyhow::Result<Vec<String>> {
-    let mut globs: Vec<String> = request
-        .excludes
-        .iter()
-        .filter_map(|pattern| exclude_to_glob(pattern))
-        .collect();
+    let mut globs = Vec::new();
+
+    for pattern in &request.excludes {
+        globs.extend(exclude_to_glob(pattern)?);
+    }
 
     for file in &request.exclude_files {
         let text = std::fs::read_to_string(file)
             .with_context(|| format!("Could not read exclude file `{}`", file.display()))?;
 
-        globs.extend(text.lines().filter_map(exclude_to_glob));
+        for line in text.lines() {
+            let glob = exclude_to_glob(line)
+                .with_context(|| format!("In exclude file `{}`", file.display()))?;
+            globs.extend(glob);
+        }
     }
 
     Ok(globs)
@@ -233,6 +243,8 @@ pub struct RestoreSummary {
     pub additional: u64,
     /// Bytes that have to be fetched from the repository.
     pub restore_size: u64,
+    /// Set when the snapshot goes back to its original paths but was made on another machine.
+    pub foreign_host: Option<String>,
 }
 
 impl RestoreSummary {
@@ -241,8 +253,67 @@ impl RestoreSummary {
         &self,
         delete: bool,
     ) -> bool {
-        self.files_overwritten > 0 || (delete && self.additional > 0)
+        self.files_overwritten > 0 || (delete && self.additional > 0) || self.foreign_host.is_some()
     }
+}
+
+/// The hostname rustic would store in a snapshot made right now.
+fn current_hostname() -> Option<String> {
+    SnapshotOptions::default()
+        .to_snapshot()
+        .ok()
+        .map(|snapshot| snapshot.hostname)
+}
+
+/// Refuse restores that would end up somewhere else than the plan suggests.
+///
+/// Rustic plans without following symlinks but writes through them, and it treats an existing directory
+/// as the place to restore into even when the snapshot holds a single file. Both would touch files that the
+/// snapshot does not cover, so they are reported instead (nothing is read or changed besides `lstat`).
+fn check_destination(
+    job: &RestoreJob,
+    nodes: impl Iterator<Item = rustic_core::RusticResult<(PathBuf, rustic_core::repofile::Node)>>,
+) -> anyhow::Result<()> {
+    let root = &job.destination;
+    let hint = "Move it out of the way first, or restore somewhere else with --target.";
+
+    let is_symlink = |path: &Path| {
+        path.symlink_metadata()
+            .is_ok_and(|metadata| metadata.file_type().is_symlink())
+    };
+
+    if is_symlink(root) && !job.node.is_symlink() {
+        bail!(
+            "`{}` is a symbolic link now, restoring would write to wherever it points. {hint}",
+            root.display()
+        );
+    }
+    if job.is_file && root.is_dir() {
+        bail!(
+            "`{}` is a file in the snapshot but a directory on disk. {hint}",
+            root.display()
+        );
+    }
+    if !job.is_file && root.exists() && !root.is_dir() {
+        bail!(
+            "`{}` is a directory in the snapshot but a file on disk. {hint}",
+            root.display()
+        );
+    }
+
+    for entry in nodes {
+        let (path, node) = entry?;
+        let on_disk = root.join(&path);
+
+        if !node.is_symlink() && is_symlink(&on_disk) {
+            bail!(
+                "`{}` is a symbolic link now, restoring would write to wherever it points. {hint}",
+                on_disk.display()
+            );
+        }
+    }
+
+    Ok(())
 }
 
 #[derive(Debug, Clone)]
@@ -358,7 +429,15 @@ pub fn restore(
 
     // 1. plan, without changing anything on disk
     let mut summary = RestoreSummary::default();
+    if request.target.is_none() {
+        summary.foreign_host = current_hostname()
+            .filter(|hostname| *hostname != snapshot.hostname)
+            .map(|_| snapshot.hostname.clone());
+    }
+
     for job in &jobs {
+        check_destination(job, repo.ls(&job.node, &ls_opts)?)?;
+
         // a destination that does not exist yet is planned against an empty directory
         let scratch;
         let destination = if job.destination.exists() {
@@ -533,24 +612,179 @@ mod tests {
 
     #[test]
     fn exclude_patterns_become_rustic_globs() {
-        assert_eq!(exclude_to_glob("*.log").as_deref(), Some("!*.log"));
+        let glob = |pattern: &str| exclude_to_glob(pattern).expect("valid pattern");
+
+        assert_eq!(glob("*.log").as_deref(), Some("!*.log"));
+        assert_eq!(glob("node_modules").as_deref(), Some("!node_modules"));
+        assert_eq!(glob("cache/").as_deref(), Some("!cache/"));
+        assert_eq!(glob("build/cache").as_deref(), Some("!**/build/cache"));
+        assert_eq!(glob("/abs/path").as_deref(), Some("!/abs/path"));
+        assert_eq!(glob("**/x/y").as_deref(), Some("!**/x/y"));
+        assert_eq!(glob("  spaced  ").as_deref(), Some("!spaced"));
+        assert_eq!(glob(""), None);
+        assert_eq!(glob("   "), None);
+        assert_eq!(glob("# comment"), None);
+
+        // "include this after all" has no equivalent; refusing beats silently excluding the file
+        let err = exclude_to_glob("!keep.txt").expect_err("negation");
+        assert!(err.to_string().contains("!keep.txt"), "{err}");
+    }
+
+    #[test]
+    fn negated_patterns_in_exclude_files_are_refused() {
+        let repo_dir = tempfile::tempdir().expect("tempdir");
+        let source = source_tree();
+        let exclude_file = repo_dir.path().join("excludes.txt");
+        fs::write(&exclude_file, "*.txt\n!keep.txt\n").expect("write");
+
+        init_repository(repository(repo_dir.path(), PASSWORD)).expect("init");
+        let request = BackupRequest {
+            paths: vec![source.path().to_path_buf()],
+            exclude_files: vec![exclude_file],
+            ..Default::default()
+        };
+
+        let err = backup(repository(repo_dir.path(), PASSWORD), &request).expect_err("negation");
+        assert!(format!("{err:#}").contains("excludes.txt"), "{err:#}");
         assert_eq!(
-            exclude_to_glob("node_modules").as_deref(),
-            Some("!node_modules")
+            snapshots(repository(repo_dir.path(), PASSWORD))
+                .expect("list")
+                .len(),
+            0
         );
-        assert_eq!(exclude_to_glob("cache/").as_deref(), Some("!cache/"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn restore_never_writes_through_symlinks() {
+        let repo_dir = tempfile::tempdir().expect("tempdir");
+        let parent = tempfile::tempdir().expect("tempdir");
+        let root = parent.path().join("project");
+        let outside = parent.path().join("outside");
+        write(&root.join("data/f.txt"), "from the snapshot");
+        write(&root.join("top.txt"), "from the snapshot");
+
+        init_repository(repository(repo_dir.path(), PASSWORD)).expect("init");
+        let request = BackupRequest {
+            paths: vec![root.clone()],
+            ..Default::default()
+        };
+        backup(repository(repo_dir.path(), PASSWORD), &request).expect("backup");
+
+        // a directory is replaced by a link to a place the snapshot knows nothing about
+        write(&outside.join("f.txt"), "precious");
+        fs::remove_dir_all(root.join("data")).expect("remove");
+        std::os::unix::fs::symlink(&outside, root.join("data")).expect("symlink");
+
+        let err = restore(
+            repository(repo_dir.path(), PASSWORD),
+            &restore_request(None),
+            |_, _| true,
+        )
+        .expect_err("symlinked directory");
+        assert!(err.to_string().contains("symbolic link"), "{err}");
         assert_eq!(
-            exclude_to_glob("build/cache").as_deref(),
-            Some("!**/build/cache")
+            fs::read_to_string(outside.join("f.txt")).expect("read"),
+            "precious"
         );
-        assert_eq!(exclude_to_glob("/abs/path").as_deref(), Some("!/abs/path"));
-        assert_eq!(exclude_to_glob("**/x/y").as_deref(), Some("!**/x/y"));
-        // already in rustic's own notation
-        assert_eq!(exclude_to_glob("!*.tmp").as_deref(), Some("!*.tmp"));
-        assert_eq!(exclude_to_glob("  spaced  ").as_deref(), Some("!spaced"));
-        assert_eq!(exclude_to_glob(""), None);
-        assert_eq!(exclude_to_glob("   "), None);
-        assert_eq!(exclude_to_glob("# comment"), None);
+
+        // same for a single file that became a link
+        fs::remove_file(root.join("data")).expect("remove link");
+        write(&root.join("data/f.txt"), "from the snapshot");
+        write(&outside.join("top.txt"), "precious");
+        fs::remove_file(root.join("top.txt")).expect("remove");
+        std::os::unix::fs::symlink(outside.join("top.txt"), root.join("top.txt")).expect("symlink");
+
+        let delete = RestoreRequest {
+            delete: true,
+            ..restore_request(None)
+        };
+        let err = restore(repository(repo_dir.path(), PASSWORD), &delete, |_, _| true)
+            .expect_err("symlinked file");
+        assert!(err.to_string().contains("symbolic link"), "{err}");
+        assert_eq!(
+            fs::read_to_string(outside.join("top.txt")).expect("read"),
+            "precious"
+        );
+
+        // and for the backed-up directory itself
+        fs::remove_dir_all(&root).expect("remove");
+        std::os::unix::fs::symlink(&outside, &root).expect("symlink");
+        let err = restore(repository(repo_dir.path(), PASSWORD), &delete, |_, _| true)
+            .expect_err("symlinked root");
+        assert!(err.to_string().contains("symbolic link"), "{err}");
+        assert_eq!(files_in(&outside), vec!["f.txt", "top.txt"]);
+    }
+
+    #[test]
+    fn file_that_became_a_directory_is_not_restored_into() {
+        let repo_dir = tempfile::tempdir().expect("tempdir");
+        let source = tempfile::tempdir().expect("tempdir");
+        let file = source.path().join("notes.txt");
+        write(&file, "important");
+
+        init_repository(repository(repo_dir.path(), PASSWORD)).expect("init");
+        let request = BackupRequest {
+            paths: vec![file.clone()],
+            ..Default::default()
+        };
+        backup(repository(repo_dir.path(), PASSWORD), &request).expect("backup");
+
+        fs::remove_file(&file).expect("remove");
+        write(&file.join("unrelated.txt"), "keep me");
+
+        let delete = RestoreRequest {
+            delete: true,
+            ..restore_request(None)
+        };
+        let err = restore(repository(repo_dir.path(), PASSWORD), &delete, |_, _| true)
+            .expect_err("type changed");
+        assert!(err.to_string().contains("directory on disk"), "{err}");
+        assert_eq!(
+            fs::read_to_string(file.join("unrelated.txt")).expect("read"),
+            "keep me"
+        );
+    }
+
+    #[test]
+    fn snapshots_from_other_hosts_need_confirmation_for_original_paths() {
+        let repo_dir = tempfile::tempdir().expect("tempdir");
+        let scratch = tempfile::tempdir().expect("tempdir");
+        let source = source_tree();
+
+        init_repository(repository(repo_dir.path(), PASSWORD)).expect("init");
+        let request = BackupRequest {
+            paths: vec![source.path().to_path_buf()],
+            host: Some("some-other-machine".to_string()),
+            ..Default::default()
+        };
+        backup(repository(repo_dir.path(), PASSWORD), &request).expect("backup");
+
+        // nothing on disk changed, but this snapshot is not from here: ask first
+        let dry = RestoreRequest {
+            dry_run: true,
+            ..restore_request(None)
+        };
+        let outcome =
+            restore(repository(repo_dir.path(), PASSWORD), &dry, |_, _| true).expect("dry run");
+        assert_eq!(
+            outcome.summary.foreign_host.as_deref(),
+            Some("some-other-machine")
+        );
+        assert_eq!(outcome.summary.files_overwritten, 0);
+        assert!(outcome.summary.is_destructive(false));
+
+        // restoring into a separate directory is harmless
+        let to_target = RestoreRequest {
+            dry_run: true,
+            ..restore_request(Some(&scratch.path().join("target")))
+        };
+        let outcome = restore(repository(repo_dir.path(), PASSWORD), &to_target, |_, _| {
+            true
+        })
+        .expect("dry run");
+        assert_eq!(outcome.summary.foreign_host, None);
+        assert!(!outcome.summary.is_destructive(false));
     }
 
     #[test]
