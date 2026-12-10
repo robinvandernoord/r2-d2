@@ -8,15 +8,19 @@ use crate::rustic_backends::r2_backend::R2Backend;
 use crate::rustic_progress::ProgressBar;
 use anyhow::{Context, anyhow, bail};
 use opendal::Operator;
-use rustic_core::repofile::SnapshotFile;
+use rustic_core::repofile::{SnapshotFile, SnapshotId};
 use rustic_core::{
-    BackupOptions, ConfigOptions, KeyOptions, LocalDestination, LocalSourceFilterOptions,
-    LsOptions, OpenStatus, PathList, Repository, RepositoryOptions, RestoreOptions,
-    SnapshotOptions,
+    BackupOptions, ConfigOptions, FullIndex, IndexedStatus, KeepOptions, KeyOptions, LimitOption,
+    LocalDestination, LocalSourceFilterOptions, LsOptions, OpenStatus, PathList, PruneOptions,
+    Repository, RepositoryOptions, RestoreOptions, SnapshotGroupCriterion, SnapshotOptions,
+    StringList,
 };
 use std::path::{Path, PathBuf};
+use std::time::Duration;
 
 pub type OpenRepository = Repository<ProgressBar, OpenStatus>;
+/// An opened repository with its complete index in memory.
+type IndexedRepository = Repository<ProgressBar, IndexedStatus<FullIndex, OpenStatus>>;
 
 /// Gitignore-style file that excludes paths from backups, looked up in every backed-up directory.
 pub const IGNORE_FILENAME: &str = ".r2ignore";
@@ -90,6 +94,8 @@ pub struct BackupRequest {
     pub exclude_files: Vec<PathBuf>,
     pub tags: Vec<String>,
     pub host: Option<String>,
+    /// Time to store in the snapshot instead of now (RFC 3339, e.g. `2026-01-31T12:00:00+01:00`).
+    pub time: Option<String>,
     /// Go through the motions without writing anything to the repository.
     pub dry_run: bool,
 }
@@ -195,6 +201,13 @@ pub fn backup(
     if let Some(host) = &request.host {
         snapshot_opts = snapshot_opts.host(host.clone());
     }
+    if let Some(time) = &request.time {
+        snapshot_opts.time = Some(time.trim().parse().map_err(|_| {
+            anyhow!(
+                "`{time}` is not a valid --time: use a date and time with UTC offset, like `2026-01-31T12:00:00+01:00`."
+            )
+        })?);
+    }
 
     let snapshot = snapshot_opts.to_snapshot()?;
 
@@ -202,12 +215,15 @@ pub fn backup(
         .context("Backup failed")
 }
 
-/// All snapshots in the repository, oldest first.
-pub fn snapshots(repo: ResticRepository) -> anyhow::Result<Vec<SnapshotFile>> {
+/// The snapshots in the repository that match the filter, oldest first.
+pub fn snapshots(
+    repo: ResticRepository,
+    filter: &SnapshotFilter,
+) -> anyhow::Result<Vec<SnapshotFile>> {
     let repo = open_repository(repo)?;
 
     let mut snapshots = repo
-        .get_all_snapshots()
+        .get_matching_snapshots(|snapshot| filter.matches(snapshot))
         .context("Could not list the snapshots")?;
     snapshots.sort_by_key(|snapshot| snapshot.time);
 
@@ -218,6 +234,14 @@ pub fn snapshots(repo: ResticRepository) -> anyhow::Result<Vec<SnapshotFile>> {
 pub struct RestoreRequest {
     /// (Prefix of) a snapshot id, or `latest`.
     pub snapshot: String,
+    /// Which snapshots `latest` chooses from; a snapshot given by id has to match as well.
+    pub filter: SnapshotFilter,
+    /// Restore only this file or directory of the snapshot (restic: `snapshot:path`), an absolute path.
+    /// Below a `target` the contents of a directory go directly into the target.
+    pub subpath: Option<PathBuf>,
+    /// Restore only these files and directories of the snapshot (absolute paths). Below a `target` they keep
+    /// their full path, like a complete restore does.
+    pub includes: Vec<PathBuf>,
     /// Restore below this directory instead of to the original paths.
     pub target: Option<PathBuf>,
     /// Remove files in the destination that are not part of the snapshot.
@@ -231,7 +255,11 @@ pub struct RestoreRequest {
 /// What a restore is going to do (or, for a dry run, would do).
 #[derive(Debug, Clone, Default, Eq, PartialEq)]
 pub struct RestoreSummary {
+    /// The paths in the snapshot that are restored, and for each where it goes (same order).
+    pub sources: Vec<String>,
     pub destinations: Vec<PathBuf>,
+    /// Whether only a part of the snapshot was asked for (`snapshot:path` or includes).
+    pub is_partial: bool,
     /// Files that do not exist yet.
     pub files_new: u64,
     /// Existing files whose content differs from the snapshot; these get overwritten.
@@ -288,7 +316,10 @@ fn check_destination(
             root.display()
         );
     }
-    if job.is_file && root.is_dir() {
+    // a link on disk that takes the place of a link from the snapshot is replaced, wherever it points
+    let replaces_link = job.node.is_symlink() && is_symlink(root);
+
+    if job.is_file && root.is_dir() && !replaces_link {
         bail!(
             "`{}` is a file in the snapshot but a directory on disk. {hint}",
             root.display()
@@ -303,7 +334,7 @@ fn check_destination(
 
     for entry in nodes {
         let (path, node) = entry?;
-        let on_disk = root.join(&path);
+        let on_disk = job.on_disk(&path);
 
         if !node.is_symlink() && is_symlink(&on_disk) {
             bail!(
@@ -334,7 +365,7 @@ fn existing_symlinks(
             continue;
         }
 
-        let on_disk = job.destination.join(&path);
+        let on_disk = job.on_disk(&path);
         if let Ok(target) = std::fs::read_link(&on_disk) {
             let changed = target != node.node_type.to_link();
             links.push((on_disk, changed));
@@ -375,12 +406,32 @@ pub struct RestoreOutcome {
 
 /// One part of a snapshot together with the place it has to go to.
 struct RestoreJob {
+    /// Path of this part in the snapshot.
+    source: String,
     node: rustic_core::repofile::Node,
     destination: PathBuf,
     is_file: bool,
 }
 
 impl RestoreJob {
+    /// Where an entry of this job ends up. For a single file or link rustic lists the item under its own
+    /// name, while the destination already is that item.
+    fn on_disk(
+        &self,
+        relative: &Path,
+    ) -> PathBuf {
+        if self.is_file {
+            self.destination.clone()
+        } else {
+            self.destination.join(relative)
+        }
+    }
+
+    /// The job is one symbolic link, not a file or a directory.
+    const fn is_single_link(&self) -> bool {
+        self.is_file && self.node.is_symlink()
+    }
+
     fn destination(
         &self,
         create: bool,
@@ -413,6 +464,207 @@ impl Drop for EmptyDir {
     }
 }
 
+/// Find the snapshot to restore: `latest` (among the snapshots the filter accepts) or (the start of) an id.
+fn find_snapshot(
+    repo: &OpenRepository,
+    snapshot_id: &str,
+    filter: &SnapshotFilter,
+) -> anyhow::Result<SnapshotFile> {
+    if snapshot_id != "latest" && !is_snapshot_id(snapshot_id) {
+        bail!("`{snapshot_id}` is not a snapshot id; use (the start of) an id or `latest`.");
+    }
+
+    let snapshot = repo
+        .get_snapshot_from_str(snapshot_id, |snapshot| filter.matches(snapshot))
+        .with_context(|| {
+            if snapshot_id == "latest" && !filter.is_empty() {
+                format!(
+                    "No snapshot found for {} (see `r2-d2 snapshots` for what is available)",
+                    filter.describe()
+                )
+            } else {
+                format!(
+                    "Snapshot `{snapshot_id}` not found (see `r2-d2 snapshots` for what is available)"
+                )
+            }
+        })?;
+
+    // rustic only applies the filter to `latest`; a snapshot that was asked for by id but is not what the
+    // filter describes is more likely a mistake than the intention
+    if !filter.matches(&snapshot) {
+        bail!(
+            "Snapshot `{}` (host `{}`, paths `{}`) does not match {}.",
+            short_id(&snapshot),
+            snapshot.hostname,
+            snapshot.paths,
+            filter.describe()
+        );
+    }
+
+    Ok(snapshot)
+}
+
+/// A path given on the command line, the way the snapshot stores it.
+///
+/// `backup` resolves symbolic links in the paths it is given, but stores links inside those as links. So only
+/// the part up to a backed-up path is resolved here (`~/project/a` when `~/project` is a link to what was
+/// backed up); the rest is taken literally, also when it is a link on disk now.
+fn path_in_snapshot(
+    roots: &[PathBuf],
+    path: &Path,
+) -> PathBuf {
+    if roots.iter().any(|root| path.starts_with(root)) {
+        return path.to_path_buf();
+    }
+
+    for ancestor in path.ancestors() {
+        let Ok(resolved) = ancestor.canonicalize() else {
+            continue;
+        };
+
+        if roots.contains(&resolved)
+            && let Ok(rest) = path.strip_prefix(ancestor)
+        {
+            return resolved.join(rest).components().collect();
+        }
+    }
+
+    // a directory above the backed-up paths (which needs a target): there are no stored links to mix up
+    match path.canonicalize() {
+        Ok(resolved) if roots.iter().any(|root| root.starts_with(&resolved)) => resolved,
+        _ => path.to_path_buf(),
+    }
+}
+
+/// Split a restore into the parts of the snapshot that are wanted and where each of them goes.
+fn restore_jobs(
+    repo: &IndexedRepository,
+    snapshot: &SnapshotFile,
+    request: &RestoreRequest,
+) -> anyhow::Result<Vec<RestoreJob>> {
+    let roots: Vec<PathBuf> = snapshot.paths.iter().map(PathBuf::from).collect();
+
+    // a file or directory of the snapshot, by its (absolute) path
+    let part = |path: &Path| -> anyhow::Result<(PathBuf, String, rustic_core::repofile::Node)> {
+        let path = &path_in_snapshot(&roots, path);
+
+        // Without a target the destination is the path itself, and rustic compares (and with `delete`:
+        // empties) everything below it. So it has to be something that was backed up, not a directory above
+        // it that the snapshot only passes through.
+        if request.target.is_none() && !roots.iter().any(|root| path.starts_with(root)) {
+            bail!(
+                "`{}` is not inside what snapshot {} backed up ({}), so it can only be restored somewhere else: add --target.",
+                path.display(),
+                short_id(snapshot),
+                snapshot.paths
+            );
+        }
+
+        let Some(source) = path.to_str().filter(|_| path.is_absolute()) else {
+            bail!(
+                "`{}` is not an absolute, unicode path in the snapshot.",
+                path.display()
+            );
+        };
+
+        let node = repo
+            .node_from_snapshot_and_path(snapshot, source)
+            .map_err(|_| {
+                anyhow!(
+                    "`{source}` is not part of snapshot {} (which holds: {}).",
+                    short_id(snapshot),
+                    snapshot.paths
+                )
+            })?;
+
+        Ok((path.clone(), source.to_string(), node))
+    };
+
+    // Rustic compares the snapshot against everything below the destination, so "original paths" is done per
+    // backed-up path. Restoring the whole tree to `/` would scan (and with `delete`: empty!) the entire disk.
+    let jobs: Vec<RestoreJob> = if let Some(subpath) = &request.subpath {
+        let (subpath, source, node) = part(subpath)?;
+        let is_file = !node.is_dir();
+
+        let destination = match &request.target {
+            None => subpath.clone(),
+            // a single file needs a name below the target; a directory brings its contents
+            Some(target) if is_file => target.join(subpath.file_name().unwrap_or_default()),
+            Some(target) => target.clone(),
+        };
+
+        vec![RestoreJob {
+            source,
+            node,
+            destination,
+            is_file,
+        }]
+    } else if !request.includes.is_empty() {
+        let mut includes = request.includes.clone();
+        includes.sort();
+        includes.dedup();
+        for (position, include) in includes.iter().enumerate() {
+            // sorted, so a parent directory always comes before what is inside it
+            if let Some(parent) = includes[..position]
+                .iter()
+                .find(|earlier| include.starts_with(earlier))
+            {
+                bail!(
+                    "`{}` is already covered by `{}`; include one of the two.",
+                    include.display(),
+                    parent.display()
+                );
+            }
+        }
+
+        includes
+            .iter()
+            .map(|include| {
+                let (include, source, node) = part(include)?;
+                let is_file = !node.is_dir();
+
+                // below a target: the full path, like a complete restore lays things out
+                let destination = request.target.as_ref().map_or_else(
+                    || include.clone(),
+                    |target| target.join(include.strip_prefix("/").unwrap_or(&include)),
+                );
+
+                Ok(RestoreJob {
+                    source,
+                    node,
+                    destination,
+                    is_file,
+                })
+            })
+            .collect::<anyhow::Result<_>>()?
+    } else if let Some(target) = &request.target {
+        vec![RestoreJob {
+            source: "/".to_string(),
+            node: repo.node_from_snapshot_and_path(snapshot, "")?,
+            destination: target.clone(),
+            is_file: false,
+        }]
+    } else {
+        snapshot
+            .paths
+            .iter()
+            .map(|path| {
+                let node = repo.node_from_snapshot_and_path(snapshot, path)?;
+                let is_file = !node.is_dir();
+
+                Ok(RestoreJob {
+                    source: path.clone(),
+                    node,
+                    destination: PathBuf::from(path),
+                    is_file,
+                })
+            })
+            .collect::<anyhow::Result<_>>()?
+    };
+
+    Ok(jobs)
+}
+
 /// Restore a snapshot, either to the original paths or below `request.target`.
 ///
 /// The work is planned first without touching the disk. `confirm` then gets to see the plan and may veto it;
@@ -422,50 +674,19 @@ pub fn restore(
     request: &RestoreRequest,
     confirm: impl FnOnce(&SnapshotFile, &RestoreSummary) -> bool,
 ) -> anyhow::Result<RestoreOutcome> {
-    let snapshot_id = request.snapshot.trim();
-    if snapshot_id.is_empty() || snapshot_id.contains(':') {
-        bail!("`{snapshot_id}` is not a snapshot id; use (the start of) an id or `latest`.");
+    if request.subpath.is_some() && !request.includes.is_empty() {
+        bail!("Use either `snapshot:path` or --include, not both.");
     }
 
     // look up the snapshot before loading the index, so a typo in the id fails fast
     let repo = open_repository(repo)?;
-
-    let snapshot = repo
-        .get_snapshot_from_str(snapshot_id, |_| true)
-        .with_context(|| {
-            format!(
-                "Snapshot `{snapshot_id}` not found (see `r2-d2 snapshots` for what is available)"
-            )
-        })?;
+    let snapshot = find_snapshot(&repo, request.snapshot.trim(), &request.filter)?;
 
     let repo = repo
         .to_indexed()
         .context("Could not read the repository index")?;
 
-    // Rustic compares the snapshot against everything below the destination, so "original paths" is done per
-    // backed-up path. Restoring the whole tree to `/` would scan (and with `delete`: empty!) the entire disk.
-    let jobs: Vec<RestoreJob> = if let Some(target) = &request.target {
-        vec![RestoreJob {
-            node: repo.node_from_snapshot_and_path(&snapshot, "")?,
-            destination: target.clone(),
-            is_file: false,
-        }]
-    } else {
-        snapshot
-            .paths
-            .iter()
-            .map(|path| {
-                let node = repo.node_from_snapshot_and_path(&snapshot, path)?;
-                let is_file = !node.is_dir();
-
-                Ok(RestoreJob {
-                    node,
-                    destination: PathBuf::from(path),
-                    is_file,
-                })
-            })
-            .collect::<anyhow::Result<_>>()?
-    };
+    let jobs = restore_jobs(&repo, &snapshot, request)?;
 
     if jobs.is_empty() {
         bail!("Snapshot `{}` does not contain any paths.", snapshot.id);
@@ -477,7 +698,10 @@ pub fn restore(
     let ls_opts = LsOptions::default().recursive(true);
 
     // 1. plan, without changing anything on disk
-    let mut summary = RestoreSummary::default();
+    let mut summary = RestoreSummary {
+        is_partial: request.subpath.is_some() || !request.includes.is_empty(),
+        ..Default::default()
+    };
     if request.target.is_none() {
         summary.foreign_host = current_hostname()
             .filter(|hostname| *hostname != snapshot.hostname)
@@ -489,7 +713,8 @@ pub fn restore(
 
         // a destination that does not exist yet is planned against an empty directory
         let scratch;
-        let destination = if job.destination.exists() {
+        // (a single link is never compared with what the link on disk points to)
+        let destination = if job.destination.exists() && !job.is_single_link() {
             job.destination(false)?
         } else {
             scratch = EmptyDir::new()?;
@@ -505,6 +730,7 @@ pub fn restore(
             )
             .with_context(|| format!("Could not plan restoring `{}`", job.destination.display()))?;
 
+        summary.sources.push(job.source.clone());
         summary.destinations.push(job.destination.clone());
         // rustic does not count links; one that points elsewhere now is an overwrite like any other
         summary.files_overwritten += changed_symlinks(job, repo.ls(&job.node, &ls_opts)?)?;
@@ -526,6 +752,12 @@ pub fn restore(
 
     // 2. actually restore
     for job in &jobs {
+        // rustic looks at what the destination is now; a link to a directory would make it restore into
+        // that directory, so the link on disk goes first
+        if job.is_single_link() {
+            remove_existing_symlinks(job, repo.ls(&job.node, &ls_opts)?)?;
+        }
+
         let destination = job.destination(true)?;
         let nodes = repo.ls(&job.node, &ls_opts)?;
 
@@ -546,6 +778,555 @@ pub fn restore(
     })
 }
 
+/// Which snapshots a command looks at. An empty filter matches every snapshot.
+#[derive(Debug, Clone, Default, Eq, PartialEq)]
+pub struct SnapshotFilter {
+    /// Only snapshots made on one of these hosts.
+    pub hosts: Vec<String>,
+    /// Only snapshots that were made of all of these (absolute) paths, like restic's `--path`.
+    pub paths: Vec<String>,
+    /// Each entry is a comma separated list of tags. A snapshot matches when it carries every tag of at least
+    /// one entry, like restic's `--tag`.
+    pub tags: Vec<String>,
+}
+
+impl SnapshotFilter {
+    pub const fn is_empty(&self) -> bool {
+        self.hosts.is_empty() && self.paths.is_empty() && self.tags.is_empty()
+    }
+
+    pub fn matches(
+        &self,
+        snapshot: &SnapshotFile,
+    ) -> bool {
+        let tags: Vec<StringList> = self.tags.iter().map(|tags| string_list(tags)).collect();
+
+        (self.hosts.is_empty() || self.hosts.contains(&snapshot.hostname))
+            && self.paths.iter().all(|path| snapshot.paths.contains(path))
+            && snapshot.tags.matches(&tags)
+    }
+
+    /// The filter in words, for messages like "no snapshot found for host `x`".
+    pub fn describe(&self) -> String {
+        let mut parts = Vec::new();
+
+        if !self.hosts.is_empty() {
+            parts.push(format!("host `{}`", self.hosts.join("` or `")));
+        }
+        if !self.paths.is_empty() {
+            parts.push(format!("path `{}`", self.paths.join("` and `")));
+        }
+        if !self.tags.is_empty() {
+            parts.push(format!("tag `{}`", self.tags.join("` or `")));
+        }
+
+        parts.join(", ")
+    }
+}
+
+/// A comma separated list as rustic's own list type; surrounding whitespace and empty entries are dropped.
+fn string_list(list: &str) -> StringList {
+    let mut result = StringList::default();
+    for entry in list.split(',').map(str::trim) {
+        if !entry.is_empty() {
+            result.add(entry.to_string());
+        }
+    }
+    result
+}
+
+/// Which snapshots `forget` keeps, the same rules as restic's `--keep-*` options.
+///
+/// A count of `-1` keeps all snapshots of that kind.
+#[derive(Debug, Clone, Default, Eq, PartialEq)]
+pub struct KeepPolicy {
+    pub last: Option<i32>,
+    pub hourly: Option<i32>,
+    pub daily: Option<i32>,
+    pub weekly: Option<i32>,
+    pub monthly: Option<i32>,
+    pub yearly: Option<i32>,
+    /// Durations like `2y5m7d3h`, see [`parse_keep_duration`]; counted back from the newest snapshot.
+    pub within: Option<String>,
+    pub within_hourly: Option<String>,
+    pub within_daily: Option<String>,
+    pub within_weekly: Option<String>,
+    pub within_monthly: Option<String>,
+    pub within_yearly: Option<String>,
+    /// Keep snapshots with these tags (each entry a comma separated list, all of which must be present).
+    pub tags: Vec<String>,
+}
+
+impl KeepPolicy {
+    pub fn is_empty(&self) -> bool {
+        *self == Self::default()
+    }
+
+    fn to_keep_options(&self) -> anyhow::Result<KeepOptions> {
+        let count = |name: &str, value: Option<i32>| match value {
+            Some(value) if value < -1 => {
+                bail!(
+                    "--keep-{name} {value} is not valid: use a number, or -1 to keep all of them."
+                )
+            },
+            // "keep zero" is the same as not giving the option, which is also how restic reads it
+            Some(0) | None => Ok(None),
+            Some(value) => Ok(Some(value)),
+        };
+        let within = |name: &str, value: &Option<String>| {
+            value
+                .as_deref()
+                .map(|value| {
+                    parse_keep_duration(value)
+                        .with_context(|| format!("Invalid value for --keep-{name}"))
+                })
+                .transpose()
+        };
+
+        // `KeepOptions` can not be built with a struct expression (it is non-exhaustive), and its setters would
+        // need `humantime` types by name; plain assignments avoid both.
+        let mut options = KeepOptions::default();
+        options.keep_last = count("last", self.last)?;
+        options.keep_hourly = count("hourly", self.hourly)?;
+        options.keep_daily = count("daily", self.daily)?;
+        options.keep_weekly = count("weekly", self.weekly)?;
+        options.keep_monthly = count("monthly", self.monthly)?;
+        options.keep_yearly = count("yearly", self.yearly)?;
+        options.keep_within = within("within", &self.within)?.map(Into::into);
+        options.keep_within_hourly = within("within-hourly", &self.within_hourly)?.map(Into::into);
+        options.keep_within_daily = within("within-daily", &self.within_daily)?.map(Into::into);
+        options.keep_within_weekly = within("within-weekly", &self.within_weekly)?.map(Into::into);
+        options.keep_within_monthly =
+            within("within-monthly", &self.within_monthly)?.map(Into::into);
+        options.keep_within_yearly = within("within-yearly", &self.within_yearly)?.map(Into::into);
+        options.keep_tags = self
+            .tags
+            .iter()
+            .map(|tags| string_list(tags))
+            .filter(|tags| *tags != StringList::default())
+            .collect();
+
+        Ok(options)
+    }
+}
+
+/// Parse a duration the way restic's `--keep-within` writes them: `2y5m7d3h` is two years, five months, seven
+/// days and three hours. Every part is optional, the order is fixed.
+///
+/// Unlike restic this does not count on the calendar: a month is 30.44 days and a year 365.25 days.
+pub fn parse_keep_duration(text: &str) -> anyhow::Result<Duration> {
+    const HOUR: u64 = 60 * 60;
+    const DAY: u64 = 24 * HOUR;
+    // the average month and year, the same numbers `humantime` (and with it rustic) uses
+    const MAX_YEARS: u64 = 1000;
+    const UNITS: [(char, u64); 4] = [('y', 31_557_600), ('m', 2_630_016), ('d', DAY), ('h', HOUR)];
+
+    let invalid = || {
+        anyhow!(
+            "`{text}` is not a duration. Use years, months, days and hours in that order, like `2y5m7d3h`, `30d` or `12h`."
+        )
+    };
+
+    let mut seconds: u64 = 0;
+    let mut digits = String::new();
+    let mut next_unit = 0;
+
+    for character in text.trim().chars() {
+        if character.is_ascii_digit() {
+            digits.push(character);
+            continue;
+        }
+
+        let position = UNITS[next_unit..]
+            .iter()
+            .position(|(unit, _)| *unit == character)
+            .ok_or_else(invalid)?;
+        let amount: u64 = digits.parse().map_err(|_| invalid())?;
+
+        seconds = amount
+            .checked_mul(UNITS[next_unit + position].1)
+            .and_then(|part| seconds.checked_add(part))
+            .ok_or_else(invalid)?;
+
+        next_unit += position + 1;
+        digits.clear();
+    }
+
+    if !digits.is_empty() || next_unit == 0 {
+        return Err(invalid());
+    }
+    // far more than any backup is old, and short of what date arithmetic can take
+    if seconds > MAX_YEARS * UNITS[0].1 {
+        bail!("`{text}` is too long: --keep-within takes at most {MAX_YEARS} years.");
+    }
+
+    Ok(Duration::from_secs(seconds))
+}
+
+#[derive(Debug, Clone, Default, Eq, PartialEq)]
+pub struct ForgetRequest {
+    /// Remove exactly these snapshots ((the start of) their ids). Can not be combined with a policy or filter.
+    pub ids: Vec<String>,
+    pub keep: KeepPolicy,
+    /// Only look at these snapshots; the others are neither listed nor removed.
+    pub filter: SnapshotFilter,
+    /// How snapshots are grouped before the policy is applied to each group: a comma separated list of
+    /// `host`, `paths` and `tags`. Defaults to `host,paths`, like restic.
+    pub group_by: Option<String>,
+    /// Only work out what would happen.
+    pub dry_run: bool,
+    /// Also prune the repository afterwards, so the storage is given back too.
+    pub prune: Option<PruneRequest>,
+}
+
+/// What `forget` decided for one snapshot.
+#[derive(Debug, Clone, Eq, PartialEq)]
+pub struct ForgetDecision {
+    pub snapshot: SnapshotFile,
+    pub keep: bool,
+    /// Why it is kept (`last`, `daily`, ...); for snapshots that go: why, when there is a special reason.
+    pub reasons: Vec<String>,
+}
+
+/// The snapshots of one group (by default: same host and same paths), oldest first.
+#[derive(Debug, Clone, Eq, PartialEq)]
+pub struct ForgetGroupPlan {
+    /// Empty when there is only one, unnamed group (snapshots given by id).
+    pub title: String,
+    pub snapshots: Vec<ForgetDecision>,
+}
+
+#[derive(Debug, Clone, Default, Eq, PartialEq)]
+pub struct ForgetPlan {
+    pub groups: Vec<ForgetGroupPlan>,
+}
+
+impl ForgetPlan {
+    fn decisions(&self) -> impl Iterator<Item = &ForgetDecision> {
+        self.groups.iter().flat_map(|group| group.snapshots.iter())
+    }
+
+    pub fn remove_ids(&self) -> Vec<SnapshotId> {
+        self.decisions()
+            .filter(|decision| !decision.keep)
+            .map(|decision| decision.snapshot.id)
+            .collect()
+    }
+
+    pub fn remove_count(&self) -> usize {
+        self.decisions().filter(|decision| !decision.keep).count()
+    }
+
+    pub fn keep_count(&self) -> usize {
+        self.decisions().filter(|decision| decision.keep).count()
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct ForgetOutcome {
+    pub plan: ForgetPlan,
+    /// `false` for a dry run, when nothing had to go, or when the confirmation was declined.
+    pub removed: bool,
+    /// Filled when a prune was asked for; for a dry run this is what the prune would do.
+    pub prune: Option<PruneSummary>,
+}
+
+fn forget_plan(
+    repo: &OpenRepository,
+    request: &ForgetRequest,
+) -> anyhow::Result<ForgetPlan> {
+    if !request.ids.is_empty() {
+        if !request.keep.is_empty() || !request.filter.is_empty() {
+            bail!(
+                "Give either snapshot ids or --keep-* options (with filters), not both: ids are removed as they are."
+            );
+        }
+        if let Some(id) = request.ids.iter().find(|id| !is_snapshot_id(id)) {
+            bail!(
+                "`{id}` is not a snapshot id; `forget` wants (the start of) ids, see `r2-d2 snapshots`."
+            );
+        }
+
+        let mut snapshots = repo.get_snapshots(&request.ids).context(
+            "Could not find the snapshots to forget (see `r2-d2 snapshots` for what is available)",
+        )?;
+        snapshots.sort_by_key(|snapshot| snapshot.time);
+        snapshots.dedup_by_key(|snapshot| snapshot.id);
+
+        return Ok(ForgetPlan {
+            groups: vec![ForgetGroupPlan {
+                title: String::new(),
+                snapshots: snapshots
+                    .into_iter()
+                    .map(|snapshot| ForgetDecision {
+                        snapshot,
+                        keep: false,
+                        reasons: vec!["given by id".to_string()],
+                    })
+                    .collect(),
+            }],
+        });
+    }
+
+    if request.keep.is_empty() {
+        bail!(
+            "Nothing to forget: give at least one --keep-* option (for example --keep-last 7), or the ids of the snapshots to remove."
+        );
+    }
+
+    let keep = request.keep.to_keep_options()?;
+    let group_by: SnapshotGroupCriterion = match request.group_by.as_deref() {
+        // restic's default; rustic would also group by its own `label`
+        None => SnapshotGroupCriterion::new().hostname(true).paths(true),
+        Some(group_by) => group_by.parse().map_err(|_| {
+            anyhow!("`{group_by}` is not a valid --group-by: use a comma separated list of host, paths, tags (or an empty value for one big group).")
+        })?,
+    };
+
+    let groups = repo
+        .get_forget_snapshots(&keep, group_by, |snapshot| request.filter.matches(snapshot))
+        .context("Could not work out which snapshots to forget")?;
+
+    let mut plan = ForgetPlan::default();
+
+    for group in groups.0 {
+        let mut snapshots: Vec<ForgetDecision> = group
+            .snapshots
+            .into_iter()
+            .map(|decision| ForgetDecision {
+                snapshot: decision.snapshot,
+                keep: decision.keep,
+                reasons: decision.reasons,
+            })
+            .collect();
+        snapshots.sort_by_key(|decision| decision.snapshot.time);
+
+        let title = if group.group.is_empty() {
+            "all snapshots".to_string()
+        } else {
+            group.group.to_string()
+        };
+
+        // A policy that keeps nothing at all is far more likely a mistake (a `--keep-tag` nobody uses) than
+        // the intention; restic refuses this as well.
+        if !snapshots.is_empty() && snapshots.iter().all(|decision| !decision.keep) {
+            bail!(
+                "This policy would remove every snapshot of {title}. Refusing: if that is really what you want, pass the snapshot ids to `r2-d2 forget`."
+            );
+        }
+
+        plan.groups.push(ForgetGroupPlan { title, snapshots });
+    }
+
+    plan.groups.sort_by(|a, b| a.title.cmp(&b.title));
+
+    Ok(plan)
+}
+
+/// Whether `text` could be (the start of) a snapshot id, as opposed to `latest` or a typo.
+fn is_snapshot_id(text: &str) -> bool {
+    !text.is_empty() && text.chars().all(|character| character.is_ascii_hexdigit())
+}
+
+/// Remove snapshots, either the given ones or whatever the keep policy does not want to keep.
+///
+/// The plan is made first. `confirm` then gets to see it and may veto it; it is only called when there is
+/// something to remove, and never for dry runs. A requested prune also runs when nothing is removed. Removing a snapshot does not free any storage by itself,
+/// that is what [`prune`] (or `request.prune`) is for.
+pub fn forget(
+    repo: ResticRepository,
+    request: &ForgetRequest,
+    confirm: impl FnOnce(&ForgetPlan) -> bool,
+) -> anyhow::Result<ForgetOutcome> {
+    let repo = open_repository(repo)?;
+    let plan = forget_plan(&repo, request)?;
+    let remove = plan.remove_ids();
+
+    if request.dry_run {
+        // what a prune would do if these snapshots were gone
+        let prune = request
+            .prune
+            .as_ref()
+            .map(|prune| {
+                let mut prune = prune.clone();
+                prune.dry_run = true;
+                prune_open(&repo, &prune, &remove)
+            })
+            .transpose()?;
+
+        return Ok(ForgetOutcome {
+            plan,
+            removed: false,
+            prune,
+        });
+    }
+
+    let removed = !remove.is_empty();
+
+    if removed {
+        if !confirm(&plan) {
+            return Ok(ForgetOutcome {
+                plan,
+                removed: false,
+                prune: None,
+            });
+        }
+
+        repo.delete_snapshots(&remove)
+            .context("Could not remove the snapshots")?;
+    }
+
+    // also when there was nothing to forget: packs that an earlier prune marked may be due by now
+    let prune = request
+        .prune
+        .as_ref()
+        .map(|prune| prune_open(&repo, prune, &[]))
+        .transpose()
+        .with_context(|| {
+            if removed {
+                format!(
+                    "{} snapshot(s) were removed, but the prune after that failed (run `r2-d2 prune` to try again)",
+                    remove.len()
+                )
+            } else {
+                "No snapshots were removed, and the prune failed".to_string()
+            }
+        })?;
+
+    Ok(ForgetOutcome {
+        plan,
+        removed,
+        prune,
+    })
+}
+
+#[derive(Debug, Clone, Default, Eq, PartialEq)]
+pub struct PruneRequest {
+    /// Only work out what would happen.
+    pub dry_run: bool,
+    /// Delete unused pack files right away instead of marking them first, see [`prune`].
+    pub instant_delete: bool,
+    /// How much unused data may stay behind in packs that are still partly in use: a percentage of the
+    /// repository size (`5%`, the default), a size (`500MB`) or `unlimited`.
+    pub max_unused: Option<String>,
+    /// How much data may be rewritten to get there: `10%` (the default), a size or `unlimited`.
+    pub max_repack: Option<String>,
+}
+
+/// What a prune did (or, for a dry run, would do). Sizes are in bytes.
+#[derive(Debug, Clone, Copy, Default, Eq, PartialEq)]
+pub struct PruneSummary {
+    pub dry_run: bool,
+    pub instant_delete: bool,
+    /// Data in the repository before the prune.
+    pub total: u64,
+    /// The part of that which no snapshot uses anymore.
+    pub unused: u64,
+    /// Unused data this prune drops (its pack files are removed, or marked for removal).
+    pub dropped: u64,
+    /// Unused data that stays, because repacking for it is not worth it (see `max_unused`).
+    pub unused_after: u64,
+    /// Data that is still in use and gets rewritten into new pack files.
+    pub repacked: u64,
+    /// Pack files deleted by this prune, and their size.
+    pub packs_deleted: u64,
+    pub size_deleted: u64,
+    /// Pack files that are (now) marked for removal; a later prune deletes them.
+    pub packs_marked: u64,
+    pub size_marked: u64,
+}
+
+/// Packs marked for removal are only deleted by a prune that runs at least this much later.
+pub const PRUNE_KEEP_MARKED_HOURS: u64 = 23;
+
+fn prune_open(
+    repo: &OpenRepository,
+    request: &PruneRequest,
+    ignore_snapshots: &[SnapshotId],
+) -> anyhow::Result<PruneSummary> {
+    let limit = |name: &str, value: &Option<String>| {
+        value
+            .as_deref()
+            .map(|value| {
+                value.trim().parse::<LimitOption>().map_err(|_| {
+                    anyhow!(
+                        "`{value}` is not a valid --{name}: use a percentage (`5%`), a size (`500MB`) or `unlimited`."
+                    )
+                })
+            })
+            .transpose()
+    };
+
+    let mut options = PruneOptions::default()
+        .instant_delete(request.instant_delete)
+        .ignore_snaps(ignore_snapshots.to_vec());
+    if let Some(max_unused) = limit("max-unused", &request.max_unused)? {
+        options = options.max_unused(max_unused);
+    }
+    if let Some(max_repack) = limit("max-repack", &request.max_repack)? {
+        options = options.max_repack(max_repack);
+    }
+    options.keep_delete = Duration::from_secs(PRUNE_KEEP_MARKED_HOURS * 60 * 60).into();
+
+    let plan = repo
+        .prune_plan(&options)
+        .context("Could not work out what to prune")?;
+
+    let stats = &plan.stats;
+    let sizes = stats.size_sum();
+    // packs that were marked by an earlier prune: `remove` are due now, `keep` have to wait, and `recover`
+    // turned out to be needed after all
+    let (due, waiting) = (stats.packs_to_delete, stats.size_to_delete);
+    // packs that are not needed anymore as of this prune: fully unused, repacked, or not in any index
+    let fresh_packs = stats.packs.unused + stats.packs.repack + stats.packs_unref;
+    let fresh_size = sizes.remove + sizes.repack + stats.size_unref;
+
+    let mut summary = PruneSummary {
+        dry_run: request.dry_run,
+        instant_delete: request.instant_delete,
+        total: sizes.total(),
+        unused: sizes.unused,
+        dropped: sizes.remove + sizes.repackrm,
+        unused_after: sizes.unused_after_prune(),
+        repacked: sizes.repack - sizes.repackrm,
+        ..Default::default()
+    };
+
+    if request.instant_delete {
+        summary.packs_deleted = fresh_packs + due.remove + due.keep;
+        summary.size_deleted = fresh_size + waiting.remove + waiting.keep;
+    } else {
+        summary.packs_deleted = due.remove;
+        summary.size_deleted = waiting.remove;
+        summary.packs_marked = fresh_packs + due.keep;
+        summary.size_marked = fresh_size + waiting.keep;
+    }
+
+    if !request.dry_run {
+        repo.prune(&options, plan).context("Prune failed")?;
+    }
+
+    Ok(summary)
+}
+
+/// Remove data that no snapshot uses anymore (after `forget`, or left behind by an interrupted backup).
+///
+/// Pack files that are completely unused go away, and packs that are partly unused are rewritten when that
+/// is worth it. By default this happens in two steps, which is rustic's way of staying safe without locks:
+/// a pack is first only marked in the index, and deleted by a later prune (at least
+/// [`PRUNE_KEEP_MARKED_HOURS`] hours later). A backup that runs at the same time and still refers to such a
+/// pack is noticed by that later prune, which then keeps it. `instant_delete` skips the waiting; only use it
+/// when nothing else is writing to the repository.
+///
+/// Either way the repository stays a valid restic repository: restic ignores the marks and sees the waiting
+/// packs as unreferenced files.
+pub fn prune(
+    repo: ResticRepository,
+    request: &PruneRequest,
+) -> anyhow::Result<PruneSummary> {
+    prune_open(&open_repository(repo)?, request, &[])
+}
+
 /// Short, human friendly form of a snapshot id (like restic shows them).
 pub fn short_id(snapshot: &SnapshotFile) -> String {
     snapshot.id.to_hex().chars().take(8).collect()
@@ -553,7 +1334,23 @@ pub fn short_id(snapshot: &SnapshotFile) -> String {
 
 /// Make a path absolute without requiring it to exist (restore targets are usually new directories).
 pub fn absolute_path(path: &Path) -> anyhow::Result<PathBuf> {
-    Ok(std::path::absolute(path)?)
+    // collecting the components drops a trailing slash
+    Ok(std::path::absolute(path)?.components().collect())
+}
+
+/// A path the way a snapshot stores it: absolute, with symbolic links resolved as far as the path still
+/// exists (`backup` resolves them too; what is to be restored is often gone from disk).
+pub fn snapshot_path(path: &Path) -> anyhow::Result<PathBuf> {
+    let absolute = absolute_path(path)?;
+
+    for ancestor in absolute.ancestors() {
+        if let (Ok(resolved), Ok(rest)) = (ancestor.canonicalize(), absolute.strip_prefix(ancestor))
+        {
+            return Ok(resolved.join(rest).components().collect());
+        }
+    }
+
+    Ok(absolute)
 }
 
 #[cfg(test)]
@@ -578,6 +1375,13 @@ mod tests {
 
         repository_from_operator(operator, root.to_string(), password, false)
             .expect("repository can be built")
+    }
+
+    fn all_snapshots(
+        dir: &Path,
+        password: &str,
+    ) -> anyhow::Result<Vec<SnapshotFile>> {
+        snapshots(repository(dir, password), &SnapshotFilter::default())
     }
 
     fn write(
@@ -627,6 +1431,7 @@ mod tests {
             exclude_files: vec![exclude_file.to_path_buf()],
             tags: vec!["test".to_string()],
             host: Some("testhost".to_string()),
+            time: None,
             dry_run: false,
         }
     }
@@ -700,7 +1505,7 @@ mod tests {
         let err = backup(repository(repo_dir.path(), PASSWORD), &request).expect_err("negation");
         assert!(format!("{err:#}").contains("excludes.txt"), "{err:#}");
         assert_eq!(
-            snapshots(repository(repo_dir.path(), PASSWORD))
+            all_snapshots(repo_dir.path(), PASSWORD)
                 .expect("list")
                 .len(),
             0
@@ -854,7 +1659,7 @@ mod tests {
     fn uninitialized_repository_is_reported() {
         let repo_dir = tempfile::tempdir().expect("tempdir");
 
-        let err = snapshots(repository(repo_dir.path(), PASSWORD)).expect_err("no repo yet");
+        let err = all_snapshots(repo_dir.path(), PASSWORD).expect_err("no repo yet");
         assert!(err.to_string().contains("r2-d2 init"), "{err}");
 
         let source = source_tree();
@@ -871,7 +1676,7 @@ mod tests {
         let repo_dir = tempfile::tempdir().expect("tempdir");
         init_repository(repository(repo_dir.path(), PASSWORD)).expect("init");
 
-        let err = snapshots(repository(repo_dir.path(), "wrong")).expect_err("wrong password");
+        let err = all_snapshots(repo_dir.path(), "wrong").expect_err("wrong password");
         assert!(err.to_string().contains("R2_REPO_PASSWORD"), "{err}");
 
         // init on an existing repository checks the password as well
@@ -908,7 +1713,7 @@ mod tests {
 
         init_repository(repository(repo_dir.path(), PASSWORD)).expect("init");
         assert_eq!(
-            snapshots(repository(repo_dir.path(), PASSWORD))
+            all_snapshots(repo_dir.path(), PASSWORD)
                 .expect("list")
                 .len(),
             0
@@ -929,7 +1734,7 @@ mod tests {
         assert_eq!(summary.files_new, 5, "only the files that are not excluded");
 
         // list
-        let listed = snapshots(repository(repo_dir.path(), PASSWORD)).expect("list");
+        let listed = all_snapshots(repo_dir.path(), PASSWORD).expect("list");
         assert_eq!(listed.len(), 1);
         assert_eq!(listed[0].id, first.id);
         assert_eq!(short_id(&listed[0]).len(), 8);
@@ -943,7 +1748,7 @@ mod tests {
         assert_eq!(summary.data_added_files, 0);
         assert_eq!(second.parent, Some(first.id));
         assert_eq!(
-            snapshots(repository(repo_dir.path(), PASSWORD))
+            all_snapshots(repo_dir.path(), PASSWORD)
                 .expect("list")
                 .len(),
             2
@@ -1251,10 +2056,1116 @@ mod tests {
 
         assert!(snapshot.summary.expect("summary").files_new > 0);
         assert_eq!(
-            snapshots(repository(repo_dir.path(), PASSWORD))
+            all_snapshots(repo_dir.path(), PASSWORD)
                 .expect("list")
                 .len(),
             0
+        );
+    }
+
+    /// Back up `source` after writing `content` to its `data.txt`, as `host` at noon (UTC) on `day`.
+    fn backup_on(
+        repo_dir: &Path,
+        source: &Path,
+        host: &str,
+        day: &str,
+        tags: &[&str],
+        content: &str,
+    ) -> SnapshotFile {
+        write(&source.join("data.txt"), content);
+
+        let request = BackupRequest {
+            paths: vec![source.to_path_buf()],
+            tags: tags.iter().map(ToString::to_string).collect(),
+            host: Some(host.to_string()),
+            time: Some(format!("{day}T12:00:00+00:00")),
+            ..Default::default()
+        };
+
+        backup(repository(repo_dir, PASSWORD), &request).expect("backup")
+    }
+
+    fn remaining_ids(repo_dir: &Path) -> Vec<SnapshotId> {
+        all_snapshots(repo_dir, PASSWORD)
+            .expect("list")
+            .iter()
+            .map(|snapshot| snapshot.id)
+            .collect()
+    }
+
+    fn keep_last(count: i32) -> ForgetRequest {
+        ForgetRequest {
+            keep: KeepPolicy {
+                last: Some(count),
+                ..Default::default()
+            },
+            ..Default::default()
+        }
+    }
+
+    /// Number of pack files in a repository directory.
+    fn pack_count(repo_dir: &Path) -> usize {
+        files_in(&repo_dir.join("data")).len()
+    }
+
+    fn restic_cli(
+        repo_dir: &Path,
+        args: &[&str],
+    ) -> Option<String> {
+        if Command::new("restic").arg("version").output().is_err() {
+            eprintln!("restic is not installed, skipping the compatibility check");
+            return None;
+        }
+
+        let output = Command::new("restic")
+            .arg("--repo")
+            .arg(repo_dir)
+            .arg("--no-cache")
+            .args(args)
+            .env("RESTIC_PASSWORD", PASSWORD)
+            .output()
+            .expect("restic runs");
+        assert!(
+            output.status.success(),
+            "restic {args:?} failed: {}\n{}",
+            String::from_utf8_lossy(&output.stderr),
+            String::from_utf8_lossy(&output.stdout)
+        );
+
+        Some(String::from_utf8_lossy(&output.stdout).into_owned())
+    }
+
+    #[test]
+    fn keep_durations_are_written_like_restic_does() {
+        const HOUR: u64 = 3600;
+        const DAY: u64 = 24 * HOUR;
+
+        let seconds = |text: &str| parse_keep_duration(text).expect(text).as_secs();
+
+        assert_eq!(seconds("12h"), 12 * HOUR);
+        assert_eq!(seconds("30d"), 30 * DAY);
+        assert_eq!(seconds("7d12h"), 7 * DAY + 12 * HOUR);
+        assert_eq!(seconds(" 1y "), 31_557_600);
+        assert_eq!(seconds("2m"), 2 * 2_630_016, "m means months");
+        assert_eq!(
+            seconds("1y5m7d2h"),
+            31_557_600 + 5 * 2_630_016 + 7 * DAY + 2 * HOUR
+        );
+
+        for invalid in [
+            "", "7", "d", "7x", "7d5", "1h7d", "7d7d", "-1d", "1.5d", "7 d", "1w",
+        ] {
+            let error = parse_keep_duration(invalid).expect_err(invalid);
+            assert!(error.to_string().contains("is not a duration"), "{error}");
+        }
+        assert!(parse_keep_duration("99999999999999999999y").is_err());
+        assert_eq!(seconds("1000y"), 1000 * 31_557_600);
+        for too_long in ["1001y", "300000y", "1000y1h"] {
+            let error = parse_keep_duration(too_long).expect_err(too_long);
+            assert!(error.to_string().contains("at most 1000 years"), "{error}");
+        }
+    }
+
+    #[test]
+    fn filter_matches_on_host_path_and_tags() {
+        let snapshot: SnapshotFile = serde_json::from_str(
+            r#"{
+                "time": "2026-12-10T03:04:05+00:00",
+                "tree": "1111111111111111111111111111111111111111111111111111111111111111",
+                "paths": ["/home/user/project", "/etc/app"],
+                "hostname": "laptop",
+                "tags": ["nightly", "full"]
+            }"#,
+        )
+        .expect("valid snapshot");
+
+        let filter = |hosts: &[&str], paths: &[&str], tags: &[&str]| SnapshotFilter {
+            hosts: hosts.iter().map(ToString::to_string).collect(),
+            paths: paths.iter().map(ToString::to_string).collect(),
+            tags: tags.iter().map(ToString::to_string).collect(),
+        };
+
+        assert!(SnapshotFilter::default().is_empty());
+        assert!(SnapshotFilter::default().matches(&snapshot));
+
+        assert!(filter(&["laptop"], &[], &[]).matches(&snapshot));
+        assert!(filter(&["server", "laptop"], &[], &[]).matches(&snapshot));
+        assert!(!filter(&["server"], &[], &[]).matches(&snapshot));
+
+        assert!(filter(&[], &["/etc/app"], &[]).matches(&snapshot));
+        assert!(filter(&[], &["/etc/app", "/home/user/project"], &[]).matches(&snapshot));
+        assert!(
+            !filter(&[], &["/etc/app", "/var"], &[]).matches(&snapshot),
+            "all paths have to be part of the snapshot"
+        );
+        assert!(
+            !filter(&[], &["/home/user"], &[]).matches(&snapshot),
+            "a parent directory is another path"
+        );
+
+        assert!(filter(&[], &[], &["nightly"]).matches(&snapshot));
+        assert!(filter(&[], &[], &["full, nightly"]).matches(&snapshot));
+        assert!(!filter(&[], &[], &["nightly,weekly"]).matches(&snapshot));
+        assert!(
+            filter(&[], &[], &["nightly,weekly", "full"]).matches(&snapshot),
+            "one of the tag lists is enough"
+        );
+
+        assert!(!filter(&["laptop"], &["/var"], &["nightly"]).matches(&snapshot));
+        assert_eq!(
+            filter(&["a", "b"], &["/x"], &["t"]).describe(),
+            "host `a` or `b`, path `/x`, tag `t`"
+        );
+    }
+
+    #[test]
+    fn forget_keeps_the_last_snapshots_of_every_host() {
+        let repo_dir = tempfile::tempdir().expect("tempdir");
+        let source = tempfile::tempdir().expect("tempdir");
+        init_repository(repository(repo_dir.path(), PASSWORD)).expect("init");
+
+        let mut laptop = Vec::new();
+        for day in ["2026-01-01", "2026-01-02", "2026-01-03", "2026-01-04"] {
+            laptop.push(backup_on(repo_dir.path(), source.path(), "laptop", day, &[], day).id);
+        }
+        let server = backup_on(
+            repo_dir.path(),
+            source.path(),
+            "server",
+            "2025-06-01",
+            &[],
+            "old",
+        )
+        .id;
+
+        // a dry run only reports ...
+        let dry_run = ForgetRequest {
+            dry_run: true,
+            ..keep_last(2)
+        };
+        let outcome = forget(repository(repo_dir.path(), PASSWORD), &dry_run, |_| {
+            panic!("a dry run does not ask")
+        })
+        .expect("dry run");
+        assert!(!outcome.removed);
+        assert_eq!(outcome.plan.remove_ids(), vec![laptop[0], laptop[1]]);
+        assert_eq!(outcome.plan.keep_count(), 3);
+        assert_eq!(outcome.plan.groups.len(), 2, "one group per host");
+        assert!(outcome.plan.groups[0].title.contains("laptop"));
+        assert_eq!(
+            outcome.plan.groups[0]
+                .snapshots
+                .iter()
+                .map(|decision| (decision.keep, decision.reasons.join(",")))
+                .collect::<Vec<_>>(),
+            vec![
+                (false, String::new()),
+                (false, String::new()),
+                (true, "last".to_string()),
+                (true, "last".to_string()),
+            ],
+            "oldest first, with the reason for keeping"
+        );
+        assert_eq!(remaining_ids(repo_dir.path()).len(), 5);
+
+        // ... a declined confirmation removes nothing either ...
+        let outcome = forget(
+            repository(repo_dir.path(), PASSWORD),
+            &keep_last(2),
+            |plan| {
+                assert_eq!(plan.remove_count(), 2);
+                false
+            },
+        )
+        .expect("declined");
+        assert!(!outcome.removed);
+        assert_eq!(remaining_ids(repo_dir.path()).len(), 5);
+
+        // ... and the real thing removes exactly what was announced.
+        let outcome = forget(repository(repo_dir.path(), PASSWORD), &keep_last(2), |_| {
+            true
+        })
+        .expect("forget");
+        assert!(outcome.removed);
+        assert!(outcome.prune.is_none());
+
+        let remaining = remaining_ids(repo_dir.path());
+        assert_eq!(remaining.len(), 3);
+        assert!(
+            remaining.contains(&server),
+            "the only snapshot of a host stays"
+        );
+        assert!(remaining.contains(&laptop[2]) && remaining.contains(&laptop[3]));
+
+        // nothing left to do: the confirmation is not even asked
+        let outcome = forget(repository(repo_dir.path(), PASSWORD), &keep_last(2), |_| {
+            panic!("nothing to confirm")
+        })
+        .expect("second run");
+        assert!(!outcome.removed);
+        assert_eq!(outcome.plan.remove_count(), 0);
+    }
+
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn forget_policies_follow_time_tags_filters_and_groups() {
+        let repo_dir = tempfile::tempdir().expect("tempdir");
+        let source = tempfile::tempdir().expect("tempdir");
+        init_repository(repository(repo_dir.path(), PASSWORD)).expect("init");
+
+        let dir = repo_dir.path();
+        let src = source.path();
+        let important = backup_on(dir, src, "laptop", "2025-11-15", &["important"], "a").id;
+        let november = backup_on(dir, src, "laptop", "2025-11-30", &[], "b").id;
+        let december = backup_on(dir, src, "laptop", "2025-12-20", &[], "c").id;
+        let new_year = backup_on(dir, src, "laptop", "2026-01-01", &[], "d").id;
+        let latest = backup_on(dir, src, "laptop", "2026-01-02", &[], "e").id;
+        let server = backup_on(dir, src, "server", "2026-01-02", &[], "f").id;
+
+        let plan = |request: ForgetRequest| {
+            let request = ForgetRequest {
+                dry_run: true,
+                ..request
+            };
+            forget(repository(dir, PASSWORD), &request, |_| false).map(|outcome| outcome.plan)
+        };
+        let kept = |request: ForgetRequest| -> Vec<SnapshotId> {
+            let plan = plan(request).expect("plan");
+            let removed = plan.remove_ids();
+            // in backup order, which makes the expectations below easy to read
+            [important, november, december, new_year, latest, server]
+                .into_iter()
+                .filter(|id| {
+                    plan.groups
+                        .iter()
+                        .flat_map(|group| &group.snapshots)
+                        .any(|decision| decision.snapshot.id == *id)
+                        && !removed.contains(id)
+                })
+                .collect()
+        };
+        let policy = |keep: KeepPolicy| ForgetRequest {
+            keep,
+            filter: SnapshotFilter {
+                hosts: vec!["laptop".to_string()],
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+
+        // one per month, for the last three months that have a snapshot
+        assert_eq!(
+            kept(policy(KeepPolicy {
+                monthly: Some(3),
+                ..Default::default()
+            })),
+            vec![november, december, latest]
+        );
+
+        // within a period, counted back from the latest snapshot (not from today)
+        assert_eq!(
+            kept(policy(KeepPolicy {
+                within: Some("14d".to_string()),
+                ..Default::default()
+            })),
+            vec![december, new_year, latest]
+        );
+
+        // a tag is kept next to whatever else the policy keeps
+        assert_eq!(
+            kept(policy(KeepPolicy {
+                last: Some(1),
+                tags: vec!["important".to_string()],
+                ..Default::default()
+            })),
+            vec![important, latest]
+        );
+
+        // -1 keeps everything
+        assert_eq!(
+            kept(policy(KeepPolicy {
+                daily: Some(-1),
+                ..Default::default()
+            }))
+            .len(),
+            5
+        );
+
+        // the server snapshot was not part of any of this; without the filter it is, as its own group ...
+        assert_eq!(kept(keep_last(1)), vec![latest, server]);
+
+        // ... unless everything is thrown into one group (the two newest are equally old; the tie goes to the
+        // one rustic sorts last, which is not what this test is about)
+        let one_group = kept(ForgetRequest {
+            group_by: Some(String::new()),
+            ..keep_last(1)
+        });
+        assert_eq!(one_group.len(), 1);
+        assert!(one_group[0] == latest || one_group[0] == server);
+
+        // mistakes are refused
+        let error = |request: ForgetRequest| plan(request).expect_err("refused").to_string();
+
+        assert!(error(ForgetRequest::default()).contains("Nothing to forget"));
+        assert!(
+            error(policy(KeepPolicy {
+                tags: vec!["no-such-tag".to_string()],
+                ..Default::default()
+            }))
+            .contains("would remove every snapshot"),
+        );
+        assert!(
+            error(ForgetRequest {
+                group_by: Some("colour".to_string()),
+                ..keep_last(1)
+            })
+            .contains("not a valid --group-by")
+        );
+        assert!(
+            format!(
+                "{:#}",
+                plan(policy(KeepPolicy {
+                    within: Some("soon".to_string()),
+                    ..Default::default()
+                }))
+                .expect_err("refused")
+            )
+            .contains("--keep-within")
+        );
+        assert!(
+            error(policy(KeepPolicy {
+                last: Some(-5),
+                ..Default::default()
+            }))
+            .contains("--keep-last -5")
+        );
+
+        assert_eq!(remaining_ids(dir).len(), 6, "all of that was planning only");
+    }
+
+    #[test]
+    fn forget_by_id_removes_exactly_those_snapshots() {
+        let repo_dir = tempfile::tempdir().expect("tempdir");
+        let source = tempfile::tempdir().expect("tempdir");
+        init_repository(repository(repo_dir.path(), PASSWORD)).expect("init");
+
+        let first = backup_on(repo_dir.path(), source.path(), "h", "2026-01-01", &[], "1").id;
+        let second = backup_on(repo_dir.path(), source.path(), "h", "2026-01-02", &[], "2").id;
+        let third = backup_on(repo_dir.path(), source.path(), "h", "2026-01-03", &[], "3").id;
+
+        let by_ids = |ids: &[&str]| ForgetRequest {
+            ids: ids.iter().map(ToString::to_string).collect(),
+            ..Default::default()
+        };
+        let refused = |request: ForgetRequest| {
+            forget(repository(repo_dir.path(), PASSWORD), &request, |_| true)
+                .expect_err("refused")
+                .to_string()
+        };
+
+        assert!(refused(by_ids(&["latest"])).contains("is not a snapshot id"));
+        assert!(refused(by_ids(&["ffffffffffff"])).contains("Could not find"));
+        assert!(
+            refused(ForgetRequest {
+                ids: vec![first.to_hex().to_string()],
+                ..keep_last(1)
+            })
+            .contains("not both")
+        );
+        assert_eq!(remaining_ids(repo_dir.path()).len(), 3);
+
+        // a short id and a full one; the newest snapshot may go as well when it is named
+        let short: String = first.to_hex().chars().take(8).collect();
+        let outcome = forget(
+            repository(repo_dir.path(), PASSWORD),
+            &by_ids(&[&short, third.to_hex().as_str()]),
+            |plan| {
+                assert_eq!(plan.remove_ids(), vec![first, third]);
+                true
+            },
+        )
+        .expect("forget");
+
+        assert!(outcome.removed);
+        assert_eq!(remaining_ids(repo_dir.path()), vec![second]);
+    }
+
+    #[test]
+    fn forget_with_prune_also_prunes_when_nothing_is_forgotten() {
+        let repo_dir = tempfile::tempdir().expect("tempdir");
+        let source = tempfile::tempdir().expect("tempdir");
+        init_repository(repository(repo_dir.path(), PASSWORD)).expect("init");
+        backup_on(repo_dir.path(), source.path(), "h", "2026-01-01", &[], "1");
+
+        // a pack file that no index knows, like an interrupted backup leaves behind
+        let stray = repo_dir.path().join("data/ff").join("ff".repeat(32));
+        write(&stray, "left behind");
+        let packs = pack_count(repo_dir.path());
+
+        let request = ForgetRequest {
+            prune: Some(PruneRequest {
+                instant_delete: true,
+                ..Default::default()
+            }),
+            ..keep_last(5)
+        };
+        let outcome = forget(repository(repo_dir.path(), PASSWORD), &request, |_| {
+            panic!("nothing to confirm")
+        })
+        .expect("forget");
+
+        assert!(!outcome.removed);
+        assert_eq!(outcome.prune.expect("pruned anyway").packs_deleted, 1);
+        assert_eq!(pack_count(repo_dir.path()), packs - 1);
+        assert!(!stray.exists());
+        assert_eq!(remaining_ids(repo_dir.path()).len(), 1);
+    }
+
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn prune_gives_storage_back_and_restic_still_reads_the_repository() {
+        let repo_dir = tempfile::tempdir().expect("tempdir");
+        let source = tempfile::tempdir().expect("tempdir");
+        let scratch = tempfile::tempdir().expect("tempdir");
+        init_repository(repository(repo_dir.path(), PASSWORD)).expect("init");
+
+        let dir = repo_dir.path();
+        // every snapshot brings its own, incompressible data
+        let noise = |seed: &str| -> String {
+            (0..4000)
+                .map(|_| rustic_core::Id::random().to_hex().to_string())
+                .collect::<String>()
+                + seed
+        };
+        let (old_content, new_content) = (noise("old"), noise("new"));
+        backup_on(dir, source.path(), "h", "2026-01-01", &[], &old_content);
+        backup_on(dir, source.path(), "h", "2026-01-02", &[], &noise("middle"));
+        let newest = backup_on(dir, source.path(), "h", "2026-01-03", &[], &new_content);
+
+        // nothing is unused yet
+        let summary = prune(repository(dir, PASSWORD), &PruneRequest::default()).expect("prune");
+        assert_eq!(
+            (summary.unused, summary.packs_deleted, summary.packs_marked),
+            (0, 0, 0)
+        );
+        let packs_before = pack_count(dir);
+
+        // `forget --prune --dry-run` already knows what a prune would free, without touching anything
+        let with_prune = |dry_run: bool| ForgetRequest {
+            dry_run,
+            prune: Some(PruneRequest::default()),
+            ..keep_last(1)
+        };
+        let outcome =
+            forget(repository(dir, PASSWORD), &with_prune(true), |_| true).expect("dry run");
+        let planned = outcome.prune.expect("prune was planned");
+        assert!(planned.dry_run);
+        assert!(planned.unused > 100_000, "{planned:?}");
+        assert_eq!(planned.dropped, planned.unused);
+        assert!(planned.packs_marked >= 2, "{planned:?}");
+        assert_eq!(planned.packs_deleted, 0);
+        assert_eq!(remaining_ids(dir).len(), 3);
+        assert_eq!(pack_count(dir), packs_before);
+
+        // the real run marks the packs of the two forgotten snapshots, but leaves the files for now
+        let outcome =
+            forget(repository(dir, PASSWORD), &with_prune(false), |_| true).expect("forget");
+        let marked = outcome.prune.expect("pruned");
+        assert!(outcome.removed);
+        assert_eq!(
+            (marked.packs_marked, marked.size_marked, marked.dropped),
+            (planned.packs_marked, planned.size_marked, planned.dropped),
+            "the dry run told the truth"
+        );
+        assert_eq!(remaining_ids(dir), vec![newest.id]);
+        assert_eq!(pack_count(dir), packs_before);
+
+        // restic is fine with a repository in that state
+        restic_cli(dir, &["check", "--read-data"]);
+
+        // pruning again right away changes nothing: the marked packs have to wait
+        let again = prune(repository(dir, PASSWORD), &PruneRequest::default()).expect("prune");
+        assert_eq!(again.packs_deleted, 0);
+        assert_eq!(again.packs_marked, marked.packs_marked);
+        assert_eq!(pack_count(dir), packs_before);
+
+        // unless they are deleted on request
+        let instant = PruneRequest {
+            instant_delete: true,
+            ..Default::default()
+        };
+        let dry_run = prune(
+            repository(dir, PASSWORD),
+            &PruneRequest {
+                dry_run: true,
+                ..instant.clone()
+            },
+        )
+        .expect("dry run");
+        assert_eq!(dry_run.packs_deleted, marked.packs_marked);
+        assert_eq!(pack_count(dir), packs_before);
+
+        let deleted = prune(repository(dir, PASSWORD), &instant).expect("prune");
+        assert_eq!(deleted.packs_deleted, marked.packs_marked);
+        assert!(deleted.size_deleted > 100_000, "{deleted:?}");
+        assert_eq!(deleted.packs_marked, 0);
+        assert_eq!(
+            pack_count(dir) as u64,
+            packs_before as u64 - deleted.packs_deleted,
+            "the files are really gone"
+        );
+
+        // what is left is a healthy repository, for restic ...
+        if let Some(listed) = restic_cli(dir, &["snapshots", "--json"]) {
+            let listed: serde_json::Value = serde_json::from_str(&listed).expect("json");
+            assert_eq!(listed.as_array().expect("array").len(), 1);
+            assert_eq!(listed[0]["id"], newest.id.to_hex().as_str());
+        }
+        restic_cli(dir, &["check", "--read-data"]);
+
+        // ... and for us: the remaining snapshot restores completely
+        let target = scratch.path().join("restored");
+        restore(
+            repository(dir, PASSWORD),
+            &restore_request(Some(&target)),
+            |_, _| true,
+        )
+        .expect("restore");
+        let restored_root = target.join(
+            source
+                .path()
+                .canonicalize()
+                .expect("canonical")
+                .strip_prefix("/")
+                .expect("absolute"),
+        );
+        assert_eq!(
+            fs::read_to_string(restored_root.join("data.txt")).expect("restored"),
+            new_content
+        );
+
+        // invalid limits are reported before anything happens
+        let error = prune(
+            repository(dir, PASSWORD),
+            &PruneRequest {
+                max_unused: Some("lots".to_string()),
+                ..Default::default()
+            },
+        )
+        .expect_err("refused");
+        assert!(
+            error.to_string().contains("not a valid --max-unused"),
+            "{error}"
+        );
+    }
+
+    #[test]
+    fn restic_and_r2d2_prune_each_others_leftovers() {
+        let repo_dir = tempfile::tempdir().expect("tempdir");
+        let source = tempfile::tempdir().expect("tempdir");
+        init_repository(repository(repo_dir.path(), PASSWORD)).expect("init");
+        let dir = repo_dir.path();
+
+        backup_on(dir, source.path(), "h", "2026-01-01", &[], "one");
+        backup_on(dir, source.path(), "h", "2026-01-02", &[], "two");
+        let newest = backup_on(dir, source.path(), "h", "2026-01-03", &[], "three");
+
+        let request = ForgetRequest {
+            prune: Some(PruneRequest::default()),
+            ..keep_last(1)
+        };
+        forget(repository(dir, PASSWORD), &request, |_| true).expect("forget");
+
+        // restic's own prune cleans up the packs we only marked ...
+        if restic_cli(dir, &["prune"]).is_none() {
+            return;
+        }
+        restic_cli(dir, &["check", "--read-data"]);
+
+        // ... and we are fine with what restic left behind
+        let summary = prune(repository(dir, PASSWORD), &PruneRequest::default()).expect("prune");
+        assert_eq!(summary.packs_deleted, 0);
+        assert_eq!(remaining_ids(dir), vec![newest.id]);
+        restic_cli(dir, &["check", "--read-data"]);
+    }
+
+    /// A repository with one snapshot of [`source_tree`] (without excludes). Returns the canonical source path.
+    fn repository_with_source_tree(repo_dir: &Path) -> (TempDir, PathBuf) {
+        let source = source_tree();
+        let source_path = source.path().canonicalize().expect("canonical");
+
+        init_repository(repository(repo_dir, PASSWORD)).expect("init");
+        let request = BackupRequest {
+            paths: vec![source_path.clone()],
+            host: Some("testhost".to_string()),
+            ..Default::default()
+        };
+        backup(repository(repo_dir, PASSWORD), &request).expect("backup");
+
+        (source, source_path)
+    }
+
+    #[test]
+    fn a_directory_of_a_snapshot_can_be_restored_on_its_own() {
+        let repo_dir = tempfile::tempdir().expect("tempdir");
+        let scratch = tempfile::tempdir().expect("tempdir");
+        let (_source, source_path) = repository_with_source_tree(repo_dir.path());
+
+        // below a target: the contents of the directory, without the path that led to it
+        let target = scratch.path().join("only-src");
+        let request = RestoreRequest {
+            subpath: Some(source_path.join("src")),
+            ..restore_request(Some(&target))
+        };
+        let outcome =
+            restore(repository(repo_dir.path(), PASSWORD), &request, |_, _| true).expect("restore");
+
+        assert!(outcome.restored && outcome.summary.is_partial);
+        assert_eq!(
+            outcome.summary.sources,
+            vec![source_path.join("src").display().to_string()]
+        );
+        assert_eq!(outcome.summary.destinations, vec![target.clone()]);
+        assert_eq!(outcome.summary.files_new, 3);
+        assert_eq!(
+            files_in(&target),
+            vec!["deep/data.bin", "deep/trace.log", "main.rs"]
+        );
+
+        // a single file below a target keeps its name
+        let target = scratch.path().join("one-file");
+        let request = RestoreRequest {
+            subpath: Some(source_path.join("src/main.rs")),
+            ..restore_request(Some(&target))
+        };
+        let outcome =
+            restore(repository(repo_dir.path(), PASSWORD), &request, |_, _| true).expect("restore");
+        assert_eq!(outcome.summary.files_new, 1);
+        assert_eq!(files_in(&target), vec!["main.rs"]);
+        assert_eq!(
+            fs::read_to_string(target.join("main.rs")).expect("restored"),
+            "fn main() {}"
+        );
+    }
+
+    #[test]
+    fn includes_restore_parts_of_a_snapshot_at_their_full_path() {
+        let repo_dir = tempfile::tempdir().expect("tempdir");
+        let scratch = tempfile::tempdir().expect("tempdir");
+        let (_source, source_path) = repository_with_source_tree(repo_dir.path());
+
+        let target = scratch.path().join("partial");
+        let request = RestoreRequest {
+            includes: vec![source_path.join("build"), source_path.join("readme.md")],
+            ..restore_request(Some(&target))
+        };
+        let outcome =
+            restore(repository(repo_dir.path(), PASSWORD), &request, |_, _| true).expect("restore");
+
+        let restored_root = target.join(source_path.strip_prefix("/").expect("absolute"));
+        assert_eq!(outcome.summary.files_new, 3);
+        assert_eq!(
+            outcome.summary.destinations,
+            vec![restored_root.join("build"), restored_root.join("readme.md")]
+        );
+        assert_eq!(
+            files_in(&target)
+                .iter()
+                .map(|file| Path::new(file)
+                    .strip_prefix(source_path.strip_prefix("/").expect("absolute"))
+                    .expect("full path below the target")
+                    .display()
+                    .to_string())
+                .collect::<Vec<_>>(),
+            vec!["build/cache/blob", "build/output.txt", "readme.md"]
+        );
+
+        // mistakes are reported, and nothing is written for them
+        let refused = |request: RestoreRequest| {
+            restore(repository(repo_dir.path(), PASSWORD), &request, |_, _| {
+                panic!("nothing to confirm")
+            })
+            .expect_err("refused")
+            .to_string()
+        };
+        let elsewhere = scratch.path().join("never");
+
+        let error = refused(RestoreRequest {
+            includes: vec![source_path.join("no/such/file")],
+            ..restore_request(Some(&elsewhere))
+        });
+        assert!(error.contains("is not part of snapshot"), "{error}");
+        assert!(
+            error.contains(&source_path.display().to_string()),
+            "{error}"
+        );
+
+        let error = refused(RestoreRequest {
+            includes: vec![
+                source_path.join("src/deep"),
+                source_path.join("build"),
+                source_path.join("src"),
+            ],
+            ..restore_request(Some(&elsewhere))
+        });
+        assert!(error.contains("is already covered by"), "{error}");
+
+        let error = refused(RestoreRequest {
+            subpath: Some(source_path.join("src")),
+            includes: vec![source_path.join("build")],
+            ..restore_request(Some(&elsewhere))
+        });
+        assert!(error.contains("not both"), "{error}");
+
+        let error = refused(RestoreRequest {
+            subpath: Some(PathBuf::from("relative/path")),
+            ..restore_request(Some(&elsewhere))
+        });
+        assert!(error.contains("is not an absolute"), "{error}");
+
+        assert!(!elsewhere.exists());
+    }
+
+    /// A repository with one snapshot of `<dir>/project`, which holds `real/a.txt` and the link `link -> real`.
+    fn repository_with_link(
+        repo_dir: &Path,
+        dir: &Path,
+    ) -> PathBuf {
+        let project = dir.canonicalize().expect("canonical").join("project");
+        write(&project.join("real/a.txt"), "from the backup");
+        std::os::unix::fs::symlink("real", project.join("link")).expect("symlink");
+
+        init_repository(repository(repo_dir, PASSWORD)).expect("init");
+        let request = BackupRequest {
+            paths: vec![project.clone()],
+            host: Some("testhost".to_string()),
+            ..Default::default()
+        };
+        backup(repository(repo_dir, PASSWORD), &request).expect("backup");
+
+        project
+    }
+
+    #[test]
+    fn a_directory_above_the_backup_is_never_restored_in_place() {
+        let repo_dir = tempfile::tempdir().expect("tempdir");
+        let dir = tempfile::tempdir().expect("tempdir");
+        let project = repository_with_link(repo_dir.path(), dir.path());
+        let parent = project.parent().expect("has parent").to_path_buf();
+        write(&parent.join("not-in-the-backup.txt"), "keep me");
+
+        for (subpath, includes) in [
+            (Some(parent.clone()), vec![]),
+            (Some(PathBuf::from("/")), vec![]),
+            (None, vec![parent.clone()]),
+            (None, vec![PathBuf::from("/")]),
+        ] {
+            let request = RestoreRequest {
+                subpath,
+                includes,
+                delete: true,
+                ..restore_request(None)
+            };
+            let error = restore(repository(repo_dir.path(), PASSWORD), &request, |_, _| {
+                panic!("nothing to confirm")
+            })
+            .expect_err("refused")
+            .to_string();
+
+            assert!(error.contains("add --target"), "{error}");
+        }
+        assert_eq!(
+            fs::read_to_string(parent.join("not-in-the-backup.txt")).expect("still there"),
+            "keep me"
+        );
+
+        // somewhere else it is fine: the directories that lead to the backup come along
+        let target = dir.path().join("elsewhere");
+        let request = RestoreRequest {
+            subpath: Some(parent),
+            ..restore_request(Some(&target))
+        };
+        restore(repository(repo_dir.path(), PASSWORD), &request, |_, _| true).expect("restore");
+        assert_eq!(
+            fs::read_to_string(target.join("project/real/a.txt")).expect("restored"),
+            "from the backup"
+        );
+        assert_eq!(
+            fs::read_link(target.join("project/link")).expect("a link"),
+            PathBuf::from("real")
+        );
+    }
+
+    #[test]
+    fn links_inside_a_snapshot_are_taken_literally() {
+        let repo_dir = tempfile::tempdir().expect("tempdir");
+        let dir = tempfile::tempdir().expect("tempdir");
+        let project = repository_with_link(repo_dir.path(), dir.path());
+
+        // the link itself is what is asked for, not the directory it points to
+        let target = dir.path().join("target");
+        let request = RestoreRequest {
+            subpath: Some(project.join("link")),
+            ..restore_request(Some(&target))
+        };
+        let outcome =
+            restore(repository(repo_dir.path(), PASSWORD), &request, |_, _| true).expect("restore");
+        assert_eq!(
+            outcome.summary.sources,
+            vec![project.join("link").display().to_string()]
+        );
+        assert_eq!(
+            fs::read_link(target.join("link")).expect("a link"),
+            PathBuf::from("real")
+        );
+
+        // in place: a link that points somewhere else now is put back, and what it points to is left alone
+        write(&project.join("other/a.txt"), "not from the backup");
+        fs::remove_file(project.join("link")).expect("remove");
+        std::os::unix::fs::symlink("other", project.join("link")).expect("symlink");
+
+        let request = RestoreRequest {
+            subpath: Some(project.join("link")),
+            ..restore_request(None)
+        };
+        let outcome =
+            restore(repository(repo_dir.path(), PASSWORD), &request, |_, _| true).expect("restore");
+        assert_eq!(outcome.summary.files_overwritten, 1);
+        assert_eq!(
+            fs::read_link(project.join("link")).expect("a link"),
+            PathBuf::from("real")
+        );
+        assert_eq!(
+            fs::read_to_string(project.join("other/a.txt")).expect("untouched"),
+            "not from the backup"
+        );
+
+        // a path through that link is not in the snapshot (the file is stored as `real/a.txt`)
+        let request = RestoreRequest {
+            subpath: Some(project.join("link/a.txt")),
+            ..restore_request(None)
+        };
+        let error = restore(repository(repo_dir.path(), PASSWORD), &request, |_, _| true)
+            .expect_err("refused")
+            .to_string();
+        assert!(error.contains("is not part of snapshot"), "{error}");
+
+        // a link that leads to the backed-up directory is resolved, like `backup` does
+        let alias = dir.path().join("alias");
+        std::os::unix::fs::symlink(&project, &alias).expect("symlink");
+        write(&project.join("real/a.txt"), "changed");
+
+        let request = RestoreRequest {
+            subpath: Some(alias.join("real/a.txt")),
+            ..restore_request(None)
+        };
+        let outcome =
+            restore(repository(repo_dir.path(), PASSWORD), &request, |_, _| true).expect("restore");
+        assert_eq!(
+            outcome.summary.destinations,
+            vec![project.join("real/a.txt")]
+        );
+        assert_eq!(
+            fs::read_to_string(project.join("real/a.txt")).expect("restored"),
+            "from the backup"
+        );
+    }
+
+    #[test]
+    fn a_single_file_goes_back_to_where_it_was() {
+        let repo_dir = tempfile::tempdir().expect("tempdir");
+        let (_source, source_path) = repository_with_source_tree(repo_dir.path());
+
+        // two files changed since the backup, one is gone; only one of them is asked back
+        write(&source_path.join("readme.md"), "changed");
+        write(&source_path.join("build/output.txt"), "changed too");
+        fs::remove_file(source_path.join("src/main.rs")).expect("remove");
+
+        let in_place = |path: &str, by_include: bool| {
+            let path = source_path.join(path);
+            let request = RestoreRequest {
+                subpath: (!by_include).then(|| path.clone()),
+                includes: if by_include { vec![path] } else { Vec::new() },
+                ..restore_request(None)
+            };
+            restore(repository(repo_dir.path(), PASSWORD), &request, |_, _| true)
+                .expect("restore")
+                .summary
+        };
+
+        // (the snapshot is from "testhost", so going back to the original paths asks for confirmation)
+        let summary = in_place("readme.md", false);
+        assert_eq!((summary.files_new, summary.files_overwritten), (0, 1));
+        assert_eq!(summary.destinations, vec![source_path.join("readme.md")]);
+
+        let summary = in_place("src/main.rs", true);
+        assert_eq!((summary.files_new, summary.files_overwritten), (1, 0));
+
+        assert_eq!(
+            fs::read_to_string(source_path.join("readme.md")).expect("read"),
+            "hello"
+        );
+        assert_eq!(
+            fs::read_to_string(source_path.join("src/main.rs")).expect("read"),
+            "fn main() {}"
+        );
+        assert_eq!(
+            fs::read_to_string(source_path.join("build/output.txt")).expect("read"),
+            "changed too",
+            "what was not asked for is left alone"
+        );
+
+        // a directory in place, with delete: only that directory is cleaned up
+        write(&source_path.join("src/extra.rs"), "not in the snapshot");
+        write(&source_path.join("extra.txt"), "not in the snapshot either");
+        let request = RestoreRequest {
+            subpath: Some(source_path.join("src")),
+            delete: true,
+            ..restore_request(None)
+        };
+        restore(repository(repo_dir.path(), PASSWORD), &request, |_, _| true).expect("restore");
+        assert!(!source_path.join("src/extra.rs").exists());
+        assert!(source_path.join("extra.txt").exists());
+    }
+
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn filters_decide_what_latest_means() {
+        let repo_dir = tempfile::tempdir().expect("tempdir");
+        let scratch = tempfile::tempdir().expect("tempdir");
+        let project = tempfile::tempdir().expect("tempdir");
+        let other = tempfile::tempdir().expect("tempdir");
+        init_repository(repository(repo_dir.path(), PASSWORD)).expect("init");
+
+        let dir = repo_dir.path();
+        let laptop = backup_on(
+            dir,
+            project.path(),
+            "laptop",
+            "2026-01-01",
+            &["a"],
+            "laptop",
+        );
+        let server = backup_on(
+            dir,
+            project.path(),
+            "server",
+            "2026-01-02",
+            &["b"],
+            "server",
+        );
+        let newest = backup_on(dir, other.path(), "server", "2026-01-03", &["b"], "other");
+        let project_path = project.path().canonicalize().expect("canonical");
+
+        let filter = |host: Option<&str>, path: Option<&Path>, tag: Option<&str>| SnapshotFilter {
+            hosts: host.iter().map(ToString::to_string).collect(),
+            paths: path.iter().map(|path| path.display().to_string()).collect(),
+            tags: tag.iter().map(ToString::to_string).collect(),
+        };
+        let latest = |filter: SnapshotFilter| {
+            let request = RestoreRequest {
+                filter,
+                dry_run: true,
+                ..restore_request(Some(&scratch.path().join("unused")))
+            };
+            restore(repository(dir, PASSWORD), &request, |_, _| true)
+                .map(|outcome| outcome.snapshot.id)
+        };
+
+        assert_eq!(latest(SnapshotFilter::default()).expect("any"), newest.id);
+        assert_eq!(
+            latest(filter(Some("laptop"), None, None)).expect("host"),
+            laptop.id
+        );
+        assert_eq!(
+            latest(filter(Some("server"), None, None)).expect("host"),
+            newest.id
+        );
+        assert_eq!(
+            latest(filter(None, Some(&project_path), None)).expect("path"),
+            server.id
+        );
+        assert_eq!(
+            latest(filter(Some("server"), Some(&project_path), Some("b"))).expect("all"),
+            server.id
+        );
+        assert_eq!(
+            latest(filter(None, None, Some("a"))).expect("tag"),
+            laptop.id
+        );
+
+        let error = latest(filter(Some("desktop"), None, None)).expect_err("no such host");
+        assert!(
+            error
+                .to_string()
+                .contains("No snapshot found for host `desktop`"),
+            "{error}"
+        );
+
+        // a snapshot named by id has to fit the filter as well
+        let by_id = |id: &SnapshotFile, host: &str| {
+            let request = RestoreRequest {
+                snapshot: id.id.to_hex().to_string(),
+                filter: filter(Some(host), None, None),
+                dry_run: true,
+                ..restore_request(Some(&scratch.path().join("unused")))
+            };
+            restore(repository(dir, PASSWORD), &request, |_, _| true)
+        };
+        assert_eq!(
+            by_id(&laptop, "laptop").expect("fits").snapshot.id,
+            laptop.id
+        );
+        let error = by_id(&laptop, "server").expect_err("does not fit");
+        assert!(
+            error.to_string().contains("does not match host `server`"),
+            "{error}"
+        );
+
+        // the same filters for listing
+        let listed = |filter: SnapshotFilter| -> Vec<SnapshotId> {
+            snapshots(repository(dir, PASSWORD), &filter)
+                .expect("list")
+                .iter()
+                .map(|snapshot| snapshot.id)
+                .collect()
+        };
+        assert_eq!(listed(SnapshotFilter::default()).len(), 3);
+        assert_eq!(
+            listed(filter(Some("server"), None, None)),
+            vec![server.id, newest.id]
+        );
+        assert_eq!(
+            listed(filter(None, Some(&project_path), None)),
+            vec![laptop.id, server.id]
+        );
+        assert_eq!(listed(filter(Some("desktop"), None, None)), Vec::new());
+    }
+
+    #[test]
+    fn snapshot_paths_are_absolute_and_resolved() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let real = dir.path().canonicalize().expect("canonical").join("real");
+        fs::create_dir_all(&real).expect("mkdir");
+        std::os::unix::fs::symlink(&real, dir.path().join("link")).expect("symlink");
+
+        // through a link, with a part that does not exist (anymore), and with a trailing slash
+        assert_eq!(
+            snapshot_path(&dir.path().join("link/gone/file.txt")).expect("path"),
+            real.join("gone/file.txt")
+        );
+        assert_eq!(
+            snapshot_path(Path::new(&format!("{}/", real.display()))).expect("path"),
+            real
+        );
+        assert!(
+            snapshot_path(Path::new("relative"))
+                .expect("path")
+                .is_absolute()
+        );
+        assert_eq!(
+            absolute_path(Path::new("/a/b/")).expect("path"),
+            PathBuf::from("/a/b")
         );
     }
 
@@ -1336,7 +3247,7 @@ mod tests {
             "--host",
             "restic-host",
         ]);
-        let ours = snapshots(repository(repo_dir.path(), PASSWORD)).expect("list");
+        let ours = all_snapshots(repo_dir.path(), PASSWORD).expect("list");
         assert_eq!(ours.len(), 2);
         assert_eq!(ours[1].hostname, "restic-host");
     }

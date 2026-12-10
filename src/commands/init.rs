@@ -1,11 +1,11 @@
 use crate::cli::{InitOptions, Process};
 use crate::commands::wipe::do_confirm_with_initial;
 use crate::config::{
-    generate_repo_password, prompt_account_config, prompt_bucket_config,
-    prompt_bucket_config_location, write_env_file,
+    ACCESS_KEYS_HINT, MissingKeys, generate_repo_password, prompt_access_keys,
+    prompt_account_config, prompt_bucket_config, prompt_bucket_config_location, write_env_file,
 };
 use crate::helpers::run_blocking;
-use crate::r2::{ApiResponse, ConfigSources, R2D2, R2D2Builder, Requirements};
+use crate::r2::{ApiResponse, BucketAccessKeys, ConfigSources, R2D2, R2D2Builder, Requirements};
 use crate::restic::{init_repository, is_initialized, open_repository};
 use crate::s3_bucket::BucketState;
 use anyhow::{Context, anyhow, bail};
@@ -14,6 +14,7 @@ use serde::Serialize;
 use serde_json::Value;
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
+use std::time::Duration;
 
 /// Convert any `Serialize` struct into a `HeaderMap`
 /// using Serde's default serialization rules.
@@ -257,13 +258,29 @@ const fn requirements(
     }
 }
 
+/// Whether `init` may create the S3 access keys itself when there are none.
+///
+/// Only on Cloudflare (the keys are made from a Cloudflare API token). With prompts the question is asked;
+/// without prompts it has to be asked for with `--create-access-keys`, since it creates a credential and
+/// writes it to disk.
+fn may_create_access_keys(
+    settings: &R2D2Builder,
+    options: &InitOptions,
+) -> bool {
+    settings.is_cloudflare()
+        && !settings.has_any_access_key()
+        && !options.no
+        && (options.create_access_keys || !options.no_interaction)
+}
+
 /// Interactive setup: ask for whatever is needed and store it in the `--config` file,
-/// or else in the config files the user picks. Returns where the bucket settings went.
+/// or else in the config files the user picks. Returns where the bucket settings went, and whether the user
+/// wants the access keys to be created.
 async fn prompt_config(
     options: &InitOptions,
     sources: &ConfigSources,
     settings: &R2D2Builder,
-) -> anyhow::Result<PathBuf> {
+) -> anyhow::Result<(PathBuf, bool)> {
     let target = sources.explicit.as_deref();
 
     // Account section (collect + save); not relevant for other S3-compatible services
@@ -276,33 +293,206 @@ async fn prompt_config(
     let mut extra = settings.unsaved_project_settings(&R2D2Builder::from_files(sources)?);
     extra.remove("R2_BUCKET"); // asked for below
 
+    let missing_keys = if settings.is_cloudflare() {
+        MissingKeys::OfferToCreate {
+            yes: options.yes || options.create_access_keys,
+            no: options.no,
+        }
+    } else {
+        MissingKeys::Ask
+    };
+
     // Bucket section (collect + save)
-    prompt_bucket_config(options.bucket.clone(), extra, target).await
+    prompt_bucket_config(options.bucket.clone(), extra, target, missing_keys).await
+}
+
+/// What the configuration step of `init` came up with.
+struct InitConfig {
+    r2: R2D2,
+    /// The file that the prompts stored the bucket settings in, if they ran.
+    bucket_file: Option<PathBuf>,
+    /// S3 access keys are still missing and are to be created once the bucket exists.
+    create_access_keys: bool,
 }
 
 /// Load everything but the repository password; when that is incomplete,
 /// either ask for the rest or (with `--no-interaction`) give up.
-///
-/// Also returns the file that the prompts stored the bucket settings in, if they ran.
-async fn get_or_init_r2_config(options: &InitOptions) -> anyhow::Result<(R2D2, Option<PathBuf>)> {
+async fn get_or_init_r2_config(options: &InitOptions) -> anyhow::Result<InitConfig> {
     let sources = config_sources(options);
     let settings = R2D2Builder::from_sources(&sources)?;
     let needs_setup = !settings
         .missing(requirements(&settings, options))
         .is_empty();
 
-    let bucket_file = if needs_setup && !options.no_interaction {
-        Some(prompt_config(options, &sources, &settings).await?)
+    let (bucket_file, mut create_access_keys) = if needs_setup && !options.no_interaction {
+        let (bucket_file, create_access_keys) = prompt_config(options, &sources, &settings).await?;
+        (Some(bucket_file), create_access_keys)
     } else {
-        None
+        (None, false)
     };
 
     // (re)load: this also produces the error listing what is still missing
     let sources = config_sources(options);
     let settings = R2D2Builder::from_sources(&sources)?;
+    let mut requirements = requirements(&settings, options);
+
+    // without prompts, missing keys are created when that was asked for
+    create_access_keys |= options.no_interaction && may_create_access_keys(&settings, options);
+    if create_access_keys && !settings.has_any_access_key() {
+        requirements.s3 = false;
+    } else {
+        create_access_keys = false;
+    }
+
+    let r2 = R2D2::from_sources(&sources, requirements).map_err(|err| {
+        let could_create = options.no_interaction
+            && !options.create_access_keys
+            && settings.is_cloudflare()
+            && !settings.has_any_access_key();
+
+        if could_create {
+            anyhow!(
+                "{err}\nHint: with --create-access-keys, init creates S3 access keys for just this bucket."
+            )
+        } else {
+            err
+        }
+    })?;
+
+    Ok(InitConfig {
+        r2,
+        bucket_file,
+        create_access_keys,
+    })
+}
+
+/// Create S3 keys that only work for this bucket and store them in `target`.
+///
+/// When the keys can not be stored the token is deleted again, so no unused credential stays behind.
+async fn create_and_store_access_keys(
+    r2: &R2D2,
+    bucket: &str,
+    target: &Path,
+) -> anyhow::Result<BucketAccessKeys> {
+    let keys = r2
+        .create_bucket_access_keys(bucket)
+        .await
+        .with_context(|| format!("Could not create access keys for bucket `{bucket}`"))?;
+
+    let stored = write_env_file(
+        target,
+        &BTreeMap::from([
+            ("R2_ACCESS_KEY_ID".to_string(), keys.access_key_id.clone()),
+            (
+                "R2_SECRET_ACCESS_KEY".to_string(),
+                keys.secret_access_key.clone(),
+            ),
+        ]),
+    )
+    .await;
+
+    if let Err(err) = stored {
+        let cleanup = r2.delete_api_token(keys.owner, &keys.access_key_id).await;
+
+        return Err(match cleanup {
+            Ok(()) => err.context("The new access keys could not be saved, so they were deleted again"),
+            Err(_) => err.context(format!(
+                "The new access keys could not be saved. Delete the API token `{}` in the Cloudflare dashboard",
+                keys.token_name
+            )),
+        });
+    }
+
+    Ok(keys)
+}
+
+/// How long new access keys get to start working, and how often that is checked.
+const ACCESS_KEYS_WAIT: Duration = Duration::from_secs(60);
+const ACCESS_KEYS_RETRY: Duration = Duration::from_secs(3);
+
+/// Make sure the S3 keys can work in the bucket before a repository is set up with them.
+///
+/// New keys need a moment before R2 accepts them, so those are retried for a while (`wait`).
+async fn check_bucket_access(
+    r2: &R2D2,
+    bucket: &str,
+    wait: Duration,
+) -> anyhow::Result<()> {
+    let operator = r2.clone().into_opendal_operator()?;
+    let started = std::time::Instant::now();
+
+    loop {
+        match operator.check().await {
+            Ok(()) => return Ok(()),
+            Err(_) if started.elapsed() < wait => tokio::time::sleep(ACCESS_KEYS_RETRY).await,
+            Err(err) => {
+                return Err(anyhow::Error::from(err).context(format!(
+                    "Bucket `{bucket}` exists, but could not be accessed with `R2_ACCESS_KEY_ID` and `R2_SECRET_ACCESS_KEY`"
+                )));
+            },
+        }
+    }
+}
+
+/// The access keys step of `init` on Cloudflare: create keys for the bucket when that was asked for, falling
+/// back to entering them by hand (or, without prompts, to an explanation), then check that the keys work.
+///
+/// Returns the configuration with the keys in it.
+async fn ensure_access_keys(
+    config: InitConfig,
+    options: &InitOptions,
+) -> anyhow::Result<R2D2> {
+    let bucket = config.r2.bucket_or(&None)?;
+
+    if !config.create_access_keys {
+        if config.r2.is_cloudflare() {
+            check_bucket_access(&config.r2, &bucket, Duration::ZERO).await?;
+        }
+        return Ok(config.r2);
+    }
+
+    let sources = config_sources(options);
+    let target = config
+        .bucket_file
+        .clone()
+        .or_else(|| sources.explicit.clone())
+        .unwrap_or_else(|| PathBuf::from(".r2"));
+
+    let wait = match create_and_store_access_keys(&config.r2, &bucket, &target).await {
+        Ok(keys) => {
+            println!(
+                "Access keys for bucket `{bucket}` created and saved to {}. They belong to the new API token `{}` (Object Read & Write, this bucket only); delete that token in the Cloudflare dashboard to revoke them.",
+                target.display(),
+                keys.token_name
+            );
+            ACCESS_KEYS_WAIT
+        },
+        Err(err) if options.no_interaction => bail!("{err:#}\n{ACCESS_KEYS_HINT}"),
+        Err(err) => {
+            cliclack::log::warning(format!("{err:#}"))?;
+            cliclack::log::info(ACCESS_KEYS_HINT)?;
+            prompt_access_keys(&target).await?;
+            Duration::ZERO
+        },
+    };
+
+    // reload: the keys are in the config now
+    let sources = config_sources(options);
+    let settings = R2D2Builder::from_sources(&sources)?;
     let r2 = R2D2::from_sources(&sources, requirements(&settings, options))?;
 
-    Ok((r2, bucket_file))
+    if !wait.is_zero() {
+        println!("Waiting for the new access keys to become active ...");
+    }
+    check_bucket_access(&r2, &bucket, wait).await.with_context(|| {
+        if wait.is_zero() {
+            "Check the access keys and run `r2-d2 init` again"
+        } else {
+            "The new access keys are saved, but R2 does not accept them yet. Wait a minute and run `r2-d2 init` again"
+        }
+    })?;
+
+    Ok(r2)
 }
 
 /// Store project-level settings that were given on the command line or in the environment:
@@ -421,11 +611,15 @@ async fn prompt_repo_password(
 impl Process for InitOptions {
     async fn process(self) -> anyhow::Result<i32> {
         // 1. configuration (interactive unless everything is there already)
-        let (mut r2, bucket_file) = get_or_init_r2_config(&self).await?;
+        let config = get_or_init_r2_config(&self).await?;
+        let bucket_file = config.bucket_file.clone();
 
         // 2. bucket
-        ensure_bucket_ready(&r2, &self).await?;
+        ensure_bucket_ready(&config.r2, &self).await?;
         save_project_settings(&self, bucket_file.as_deref()).await?;
+
+        // 2b. access keys; created only now, since they are tied to the bucket
+        let mut r2 = ensure_access_keys(config, &self).await?;
 
         // 3. repository password; asked last, because the question depends on what is in the bucket
         let sources = config_sources(&self);
@@ -496,6 +690,7 @@ mod tests {
             no: false,
             bucket: None,
             no_interaction: true,
+            create_access_keys: false,
         }
     }
 
@@ -612,5 +807,143 @@ mod tests {
             .expect_err("wrong keys");
 
         assert!(error.to_string().contains("was denied"), "{error}");
+    }
+
+    // --- access keys, against a stand-in Cloudflare API on localhost -------------------------------
+
+    use crate::r2::s3_secret_of_token;
+    use crate::r2::tests::{
+        PERMISSION_GROUPS, TOKEN_ACTIVE, TOKEN_CREATED, TOKEN_DELETED, UNAUTHORIZED,
+        cloudflare_client, fake_api,
+    };
+
+    #[tokio::test]
+    async fn created_access_keys_are_stored_next_to_the_bucket_settings() {
+        let (api, server) = fake_api(vec![
+            (200, TOKEN_ACTIVE),
+            (200, PERMISSION_GROUPS),
+            (200, TOKEN_CREATED),
+        ])
+        .await;
+        let r2 = cloudflare_client(&api);
+        let dir = tempfile::tempdir().expect("tempdir");
+        let target = dir.path().join(".r2");
+        std::fs::write(&target, "# mine\nexport R2_BUCKET=bucket\n").expect("write");
+
+        let keys = create_and_store_access_keys(&r2, "bucket", &target)
+            .await
+            .expect("created");
+        assert_eq!(keys.token_name, "r2-d2: bucket");
+
+        let stored = crate::config::load_configfile(&target)
+            .expect("parses")
+            .expect("exists");
+        assert_eq!(stored["R2_BUCKET"], "bucket");
+        assert_eq!(stored["R2_ACCESS_KEY_ID"], "new-token-id");
+        assert_eq!(
+            stored["R2_SECRET_ACCESS_KEY"],
+            s3_secret_of_token("new-token-value")
+        );
+        assert!(
+            !std::fs::read_to_string(&target)
+                .expect("read")
+                .contains("new-token-value"),
+            "the token itself is not kept, only the S3 secret derived from it"
+        );
+        assert_eq!(server.await.expect("server").len(), 3);
+    }
+
+    #[tokio::test]
+    async fn keys_that_can_not_be_stored_are_deleted_again() {
+        let (api, server) = fake_api(vec![
+            (200, TOKEN_ACTIVE),
+            (200, PERMISSION_GROUPS),
+            (200, TOKEN_CREATED),
+            (200, TOKEN_DELETED),
+        ])
+        .await;
+        let r2 = cloudflare_client(&api);
+        let dir = tempfile::tempdir().expect("tempdir");
+        // a directory where the config file should be: writing it fails
+        let target = dir.path().join("in-the-way");
+        std::fs::create_dir(&target).expect("mkdir");
+
+        let error = create_and_store_access_keys(&r2, "bucket", &target)
+            .await
+            .expect_err("can not be stored");
+        assert!(format!("{error:#}").contains("deleted again"), "{error:#}");
+
+        let requests = server.await.expect("server");
+        assert!(
+            requests[3].starts_with("DELETE /client/v4/user/tokens/new-token-id HTTP/1.1"),
+            "{}",
+            requests[3]
+        );
+    }
+
+    #[tokio::test]
+    async fn a_token_without_permission_leaves_the_config_alone() {
+        let (api, server) = fake_api(vec![(200, TOKEN_ACTIVE), (403, UNAUTHORIZED)]).await;
+        let r2 = cloudflare_client(&api);
+        let dir = tempfile::tempdir().expect("tempdir");
+        let target = dir.path().join(".r2");
+
+        let error = create_and_store_access_keys(&r2, "bucket", &target)
+            .await
+            .expect_err("not allowed");
+        let message = format!("{error:#}");
+
+        assert!(
+            message.contains("Could not create access keys for bucket `bucket`"),
+            "{message}"
+        );
+        assert!(
+            message.contains("not allowed to create API tokens"),
+            "{message}"
+        );
+        assert!(!target.exists());
+        server.await.expect("server");
+    }
+
+    #[test]
+    fn access_keys_are_only_created_when_asked_for() {
+        let settings = |pairs: &[(&str, &str)]| {
+            R2D2Builder::from_map(
+                &pairs
+                    .iter()
+                    .map(|(key, value)| ((*key).to_string(), (*value).to_string()))
+                    .collect(),
+            )
+        };
+        let cloudflare = settings(&[("R2_ACCOUNT_ID", "account"), ("R2_API_TOKEN", "token")]);
+        let with_keys = settings(&[
+            ("R2_ACCOUNT_ID", "account"),
+            ("R2_ACCESS_KEY_ID", "key"),
+            ("R2_SECRET_ACCESS_KEY", "secret"),
+        ]);
+        let elsewhere = settings(&[("R2_ENDPOINT", "http://localhost:9000")]);
+
+        let interactive = InitOptions::default();
+        let flag = InitOptions {
+            create_access_keys: true,
+            ..unattended()
+        };
+
+        // with prompts the question is asked; without, only on request
+        assert!(may_create_access_keys(&cloudflare, &interactive));
+        assert!(!may_create_access_keys(&cloudflare, &unattended()));
+        assert!(may_create_access_keys(&cloudflare, &flag));
+
+        // --no answers the question
+        let refused = InitOptions {
+            no: true,
+            ..InitOptions::default()
+        };
+        assert!(!may_create_access_keys(&cloudflare, &refused));
+
+        // existing keys are never replaced, and other S3 services have no Cloudflare tokens
+        assert!(!may_create_access_keys(&with_keys, &flag));
+        assert!(!may_create_access_keys(&with_keys, &interactive));
+        assert!(!may_create_access_keys(&elsewhere, &flag));
     }
 }

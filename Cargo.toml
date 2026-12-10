@@ -52,6 +52,8 @@ rustic_core = { version = "0.7.3", default-features = false }
 opendal = { version = "0.54", default-features = false, features = ["services-s3"] }
 # the request signer opendal uses; needed directly for the two bucket-level calls opendal does not offer
 reqsign = { version = "0.16", default-features = false, features = ["services-aws", "reqwest_request"] }
+# S3 secret of an API token (its SHA-256); already in the tree through rustic_core
+sha2 = "0.10"
 bytes = "1.10.1"
 typed-path = "0.11"
 toml = "0.9"
