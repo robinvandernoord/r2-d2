@@ -1,10 +1,11 @@
-use crate::commands::list::ListOptions;
-use crate::commands::wipe::DeleteOptions;
+use crate::commands::init::{CreateBucketBody, CreateBucketOptions};
+use crate::commands::list::ListBucketOptions;
+use crate::commands::wipe::DeleteBucketOptions;
+use crate::config::{config_override, load_configfile};
 use crate::helpers::IntoPythonError;
 use crate::rustic_backends::r2_backend::R2Backend;
 use crate::rustic_progress::ProgressBar;
 use anyhow::{Context, anyhow, bail};
-use dotenvy::from_path_iter;
 use opendal::Operator;
 use pyo3::PyResult;
 use pyo3::exceptions::{PyRuntimeError, PyValueError};
@@ -14,7 +15,6 @@ use resolve_path::PathResolveExt;
 use rustic_core::{Repository, RepositoryOptions};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
-use std::env;
 use std::fmt::{Debug, Display, Formatter};
 use std::io::BufReader;
 use std::ops::{BitAnd, BitOr};
@@ -23,31 +23,16 @@ use url::Url;
 
 const CLOUDFLARE_API: &str = "https://api.cloudflare.com/client/v4/";
 
+/// Empty values (`R2_BUCKET=`) count as missing.
 fn get_from_config(
     config: &BTreeMap<String, String>,
     key: &str,
-) -> anyhow::Result<String> {
-    config.get(key).map_or_else(
-        || Err(anyhow!("Key {key} could not be found in the config.")),
-        |value| Ok(value.clone()),
-    )
-}
-
-pub fn get_from_env(key: &str) -> anyhow::Result<String> {
-    env::var(key).map_err(|_| anyhow!("Key {key} could not be found in your environment."))
-}
-
-fn read_configfile(path: &PathBuf) -> Option<BTreeMap<String, String>> {
-    let iter = from_path_iter(path).ok()?;
-
-    let mut config: BTreeMap<String, String> = BTreeMap::new();
-
-    for item in iter {
-        let (key, value) = item.ok()?;
-        config.insert(key, value);
-    }
-
-    Some(config)
+) -> Option<String> {
+    config
+        .get(key)
+        .map(|value| value.trim())
+        .filter(|value| !value.is_empty())
+        .map(ToString::to_string)
 }
 
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -319,16 +304,125 @@ pub struct R2D2Builder {
     aws_access_key_id: Option<String>,
     aws_secret_access_key: Option<String>,
     bucket: Option<String>,
+    repo_password: Option<String>,
+    endpoint: Option<String>,
+    s3_region: Option<String>,
+}
+
+/// Where configuration is read from, lowest priority first:
+/// global files, then project files (or the `--config` file instead), then environment variables.
+#[derive(Debug, Clone, Default, Eq, PartialEq)]
+pub struct ConfigSources {
+    pub global: Vec<PathBuf>,
+    pub project: Vec<PathBuf>,
+    /// Set by `--config`; replaces the project files.
+    pub explicit: Option<PathBuf>,
+    /// Normally a `--config` file has to exist; `init` may still have to create it.
+    pub allow_missing_explicit: bool,
+    /// `R2_*` environment variables; these override every file.
+    pub env: BTreeMap<String, String>,
+}
+
+impl ConfigSources {
+    /// The default locations plus the `--config` override and the process environment.
+    pub fn discover() -> Self {
+        let resolve = |path: &str| -> PathBuf { Path::new(path).resolve().into() };
+
+        let env = std::env::vars_os()
+            .filter_map(|(key, value)| Some((key.into_string().ok()?, value.into_string().ok()?)))
+            .filter(|(key, _)| key.starts_with("R2_"))
+            .collect();
+
+        Self {
+            global: vec![resolve("~/.config/.r2"), resolve("~/.r2")],
+            project: vec![resolve(".r2"), resolve(".env")],
+            explicit: config_override(),
+            allow_missing_explicit: false,
+            env,
+        }
+    }
+
+    /// Add a value that beats everything else, for command line flags like `--bucket`.
+    #[must_use]
+    pub fn with_override(
+        mut self,
+        key: &str,
+        value: Option<&str>,
+    ) -> Self {
+        if let Some(value) = value {
+            self.env.insert(key.to_string(), value.to_string());
+        }
+        self
+    }
+
+    /// Human readable list of everything that was consulted, for error messages.
+    fn describe(&self) -> String {
+        let mut places: Vec<String> = self
+            .global
+            .iter()
+            .map(|path| path.display().to_string())
+            .collect();
+
+        if let Some(explicit) = &self.explicit {
+            places.push(format!("{} (--config)", explicit.display()));
+        } else {
+            places.extend(self.project.iter().map(|path| path.display().to_string()));
+        }
+
+        places.push("environment variables".to_string());
+        places.iter().fold(String::new(), |mut list, place| {
+            list.push_str("\n  - ");
+            list.push_str(place);
+            list
+        })
+    }
+}
+
+/// Which settings a command needs; anything else may be absent.
+#[derive(Debug, Clone, Copy, Eq, PartialEq)]
+pub struct Requirements {
+    /// Cloudflare API access (`R2_ACCOUNT_ID` and `R2_API_TOKEN`)
+    pub api: bool,
+    /// S3 access (`R2_ACCESS_KEY_ID`, `R2_SECRET_ACCESS_KEY` and an endpoint)
+    pub s3: bool,
+    pub bucket: bool,
+    pub repo_password: bool,
+}
+
+impl Requirements {
+    pub const ALL: Self = Self {
+        api: true,
+        s3: true,
+        bucket: true,
+        repo_password: true,
+    };
+
+    /// The same, minus the repository password (`init` asks for that one last).
+    #[must_use]
+    pub const fn without_repo_password(mut self) -> Self {
+        self.repo_password = false;
+        self
+    }
+
+    /// Enough to talk to the restic repository in the bucket (backup, restore, snapshots).
+    pub const REPOSITORY: Self = Self {
+        api: false,
+        s3: true,
+        bucket: true,
+        repo_password: true,
+    };
 }
 
 #[derive(Serialize, Deserialize, Clone, Hash, Eq, PartialEq, Ord, PartialOrd)]
 pub struct R2D2 {
-    account_id: String,
-    apikey: String,
+    account_id: Option<String>,
+    apikey: Option<String>,
     aws_access_key_id: Option<String>,
     aws_secret_access_key: Option<String>,
     pub bucket: Option<String>,
-    // todo: repo password
+    repo_password: Option<String>,
+    endpoint_url: String,
+    s3_region: Option<String>,
 }
 
 macro_rules! bucket_request {
@@ -378,6 +472,9 @@ impl BitAnd for R2D2Builder {
             aws_access_key_id: rhs.aws_access_key_id.or(self.aws_access_key_id),
             aws_secret_access_key: rhs.aws_secret_access_key.or(self.aws_secret_access_key),
             bucket: rhs.bucket.or(self.bucket),
+            repo_password: rhs.repo_password.or(self.repo_password),
+            endpoint: rhs.endpoint.or(self.endpoint),
+            s3_region: rhs.s3_region.or(self.s3_region),
         }
     }
 }
@@ -396,103 +493,215 @@ impl BitOr for R2D2Builder {
             aws_access_key_id: self.aws_access_key_id.or(rhs.aws_access_key_id),
             aws_secret_access_key: self.aws_secret_access_key.or(rhs.aws_secret_access_key),
             bucket: self.bucket.or(rhs.bucket),
+            repo_password: self.repo_password.or(rhs.repo_password),
+            endpoint: self.endpoint.or(rhs.endpoint),
+            s3_region: self.s3_region.or(rhs.s3_region),
         }
     }
 }
 
 impl R2D2Builder {
-    pub fn from_path(path: &Path) -> anyhow::Result<Self> {
-        let abs_path = path
-            .try_resolve()
-            .map_or_else(|_| path.to_path_buf(), std::borrow::Cow::into_owned);
-
-        if let Some(config) = read_configfile(&abs_path) {
-            Ok(Self {
-                account_id: get_from_config(&config, "R2_ACCOUNT_ID").ok(),
-                apikey: get_from_config(&config, "R2_API_KEY").ok(),
-                bucket: get_from_config(&config, "R2_BUCKET").ok(),
-                aws_access_key_id: get_from_config(&config, "R2_ACCESS_KEY_ID").ok(),
-                aws_secret_access_key: get_from_config(&config, "R2_SECRET_ACCESS_KEY").ok(),
-            })
-        } else {
-            bail!("Invalid config file {}", ".r2")
+    pub fn from_map(config: &BTreeMap<String, String>) -> Self {
+        Self {
+            account_id: get_from_config(config, "R2_ACCOUNT_ID"),
+            apikey: get_from_config(config, "R2_API_TOKEN"),
+            bucket: get_from_config(config, "R2_BUCKET"),
+            aws_access_key_id: get_from_config(config, "R2_ACCESS_KEY_ID"),
+            aws_secret_access_key: get_from_config(config, "R2_SECRET_ACCESS_KEY"),
+            repo_password: get_from_config(config, "R2_REPO_PASSWORD"),
+            endpoint: get_from_config(config, "R2_ENDPOINT"),
+            s3_region: get_from_config(config, "R2_REGION"),
         }
     }
 
-    pub fn from_filename(filename: &str) -> anyhow::Result<Self> {
-        let path = Path::new(filename);
-        Self::from_path(path)
+    /// Read one config file; a file that does not exist yields an empty builder.
+    pub fn from_path(path: &Path) -> anyhow::Result<Self> {
+        Ok(load_configfile(path)?
+            .as_ref()
+            .map_or_default(Self::from_map))
     }
 
-    /// Read .r2 config file
-    pub fn from_dot_r2() -> anyhow::Result<Self> {
-        Self::from_filename(".r2")
+    /// Only the config files, without the environment: what is actually stored on disk.
+    pub fn from_files(sources: &ConfigSources) -> anyhow::Result<Self> {
+        let mut combined = Self::default();
+
+        for path in &sources.global {
+            combined = combined & Self::from_path(path)?;
+        }
+
+        if let Some(explicit) = &sources.explicit {
+            if !explicit.is_file() && !sources.allow_missing_explicit {
+                bail!(
+                    "Config file `{}` (--config) does not exist.",
+                    explicit.display()
+                );
+            }
+            combined = combined & Self::from_path(explicit)?;
+        } else {
+            for path in &sources.project {
+                let is_dotenv = path.file_name().is_some_and(|name| name == ".env");
+
+                let settings = match Self::from_path(path) {
+                    Ok(settings) => settings,
+                    // a `.env` is shared with other tools and may use syntax we do not understand;
+                    // that should not break r2-d2.
+                    Err(err) if is_dotenv => {
+                        eprintln!("Warning: ignoring {err:#}");
+                        Self::default()
+                    },
+                    Err(err) => return Err(err),
+                };
+                combined = combined & settings;
+            }
+        }
+
+        Ok(combined)
     }
 
-    pub fn from_global_dot_r2() -> anyhow::Result<Self> {
-        Self::from_filename("~/.r2").or_else(|_| Self::from_filename("~/.config/.r2"))
+    /// Combine all sources: later (more specific) sources overwrite earlier ones.
+    pub fn from_sources(sources: &ConfigSources) -> anyhow::Result<Self> {
+        // use & to overwrite
+        // use | to fill
+        Ok(Self::from_files(sources)? & Self::from_map(&sources.env))
     }
 
-    pub fn from_dotenv() -> anyhow::Result<Self> {
-        Self::from_filename(".env")
+    pub const fn has_custom_endpoint(&self) -> bool {
+        self.endpoint.is_some()
     }
 
-    pub fn from_env() -> anyhow::Result<Self> {
-        Ok(Self {
-            account_id: get_from_env("R2_ACCOUNT_ID").ok(),
-            apikey: get_from_env("R2_API_KEY").ok(),
-            bucket: get_from_env("R2_BUCKET").ok(),
-            aws_access_key_id: get_from_env("R2_ACCESS_KEY_ID").ok(),
-            aws_secret_access_key: get_from_env("R2_SECRET_ACCESS_KEY").ok(),
+    pub const fn has_repo_password(&self) -> bool {
+        self.repo_password.is_some()
+    }
+
+    /// The non-secret, project-level settings of `self` that are not yet stored in `stored`,
+    /// as lines for a config file. Credentials are deliberately left out.
+    pub fn unsaved_project_settings(
+        &self,
+        stored: &Self,
+    ) -> BTreeMap<String, String> {
+        let candidates = [
+            ("R2_BUCKET", &self.bucket, &stored.bucket),
+            ("R2_ENDPOINT", &self.endpoint, &stored.endpoint),
+            ("R2_REGION", &self.s3_region, &stored.s3_region),
+        ];
+
+        candidates
+            .into_iter()
+            .filter(|(_, wanted, saved)| wanted != saved)
+            .filter_map(|(key, wanted, _)| Some((key.to_string(), wanted.clone()?)))
+            .collect()
+    }
+
+    pub fn missing(
+        &self,
+        requirements: Requirements,
+    ) -> Vec<&'static str> {
+        let mut result = Vec::new();
+
+        if requirements.api {
+            if self.account_id.is_none() {
+                result.push("R2_ACCOUNT_ID");
+            }
+            if self.apikey.is_none() {
+                result.push("R2_API_TOKEN");
+            }
+        }
+        if requirements.s3 {
+            if self.account_id.is_none() && self.endpoint.is_none() && !requirements.api {
+                result.push("R2_ACCOUNT_ID (or R2_ENDPOINT)");
+            }
+            if self.aws_access_key_id.is_none() {
+                result.push("R2_ACCESS_KEY_ID");
+            }
+            if self.aws_secret_access_key.is_none() {
+                result.push("R2_SECRET_ACCESS_KEY");
+            }
+        }
+        if requirements.bucket && self.bucket.is_none() {
+            result.push("R2_BUCKET");
+        }
+        if requirements.repo_password && self.repo_password.is_none() {
+            result.push("R2_REPO_PASSWORD");
+        }
+
+        result
+    }
+
+    pub fn build(
+        self,
+        requirements: Requirements,
+    ) -> anyhow::Result<R2D2> {
+        let missing = self.missing(requirements);
+        if !missing.is_empty() {
+            bail!("Incomplete config, missing: {}", missing.join(", "));
+        }
+
+        let endpoint_url = match (self.endpoint, &self.account_id) {
+            (Some(endpoint), _) => endpoint,
+            (None, Some(account_id)) => format!("https://{account_id}.{R2_BASE_URL}"),
+            // only reachable when S3 access is not required
+            (None, None) => String::new(),
+        };
+
+        Ok(R2D2 {
+            account_id: self.account_id,
+            apikey: self.apikey,
+            aws_access_key_id: self.aws_access_key_id,
+            aws_secret_access_key: self.aws_secret_access_key,
+            bucket: self.bucket,
+            repo_password: self.repo_password,
+            endpoint_url,
+            s3_region: self.s3_region,
         })
     }
-
-    const fn is_complete(&self) -> bool {
-        self.account_id.is_some() && self.apikey.is_some()
-        // other fields are optional in R2D2
-    }
 }
+
+const R2_BASE_URL: &str = "r2.cloudflarestorage.com";
 
 impl TryFrom<R2D2Builder> for R2D2 {
     type Error = anyhow::Error;
 
     fn try_from(value: R2D2Builder) -> Result<Self, Self::Error> {
-        if !value.is_complete() {
-            bail!("Incomplete config");
-        }
-
-        Ok(Self {
-            account_id: value
-                .account_id
-                .expect("Should be filled if value.is_complete"),
-            apikey: value.apikey.expect("Should be filled if value.is_complete"),
-            aws_access_key_id: value.aws_access_key_id,
-            aws_secret_access_key: value.aws_secret_access_key,
-            bucket: value.bucket,
-        })
+        value.build(Requirements::ALL)
     }
 }
+
+const ERROCODE_BUCKET_NOT_EXIST: i32 = 10006;
 
 impl R2D2 {
     // low-level: config, setup stuff:
 
+    /// Load the config for a command that needs every setting.
     pub fn guess() -> anyhow::Result<Self> {
-        // .r2, then .env, then environment variables
+        Self::guess_for(Requirements::ALL)
+    }
 
-        let settings_local = R2D2Builder::from_dot_r2().unwrap_or_default();
-        let settings_global = R2D2Builder::from_global_dot_r2().unwrap_or_default();
-        let settings_env = R2D2Builder::from_env().unwrap_or_default();
-        let settings_dotenv = R2D2Builder::from_dotenv().unwrap_or_default();
+    /// Load the config from the default sources, requiring only what the command needs.
+    pub fn guess_for(requirements: Requirements) -> anyhow::Result<Self> {
+        Self::from_sources(&ConfigSources::discover(), requirements)
+    }
 
-        // use & to overwrite
-        // use | to fill
-        let settings_combined = settings_global & settings_env & settings_local & settings_dotenv;
+    pub fn from_sources(
+        sources: &ConfigSources,
+        requirements: Requirements,
+    ) -> anyhow::Result<Self> {
+        let settings = R2D2Builder::from_sources(sources)?;
+        let missing = settings.missing(requirements);
 
-        if settings_combined.is_complete() {
-            settings_combined.try_into()
-        } else {
-            bail!("No complete config could be found (tried .r2, .env, environment variables)")
+        if !missing.is_empty() {
+            bail!(
+                "No complete config could be found.\nMissing: {}\nLooked in:{}\nRun `r2-d2 init` to set things up, or provide the missing values as environment variables.",
+                missing.join(", "),
+                sources.describe()
+            );
         }
+
+        settings.build(requirements)
+    }
+
+    /// The Cloudflare API (bucket management, usage) needs an account id and API token.
+    pub const fn has_api_access(&self) -> bool {
+        self.account_id.is_some() && self.apikey.is_some()
     }
 
     pub fn bucket_or(
@@ -504,6 +713,10 @@ impl R2D2 {
         };
 
         Ok(bucket.to_string())
+    }
+
+    pub fn bucket_or_default(&self) -> String {
+        self.bucket.clone().unwrap_or_default()
     }
 
     // /// `SharedCredentialsProvider` eats self so it needs to be owned.
@@ -527,12 +740,17 @@ impl R2D2 {
     //     Ok(S3Client::new(&shared_config))
     // }
 
+    pub fn is_cloudflare(&self) -> bool {
+        self.endpoint_url.ends_with(R2_BASE_URL)
+    }
+
     pub fn into_opendal_backend(self) -> anyhow::Result<R2Backend> {
         R2Backend::try_new(
-            self.account_id,
             self.aws_access_key_id.unwrap_or_default(),
             self.aws_secret_access_key.unwrap_or_default(),
             self.bucket.unwrap_or_default(),
+            self.endpoint_url,
+            self.s3_region.as_deref(),
         )
     }
 
@@ -543,7 +761,11 @@ impl R2D2 {
     }
 
     pub fn into_rustic(self) -> anyhow::Result<ResticRepository> {
-        let repo_opts = RepositoryOptions::default().password("test");
+        let Some(password) = self.repo_password.clone() else {
+            bail!("Cannot start Rustic without a repo password.")
+        };
+
+        let repo_opts = RepositoryOptions::default().password(password);
 
         let backend = self.into_opendal_backend()?;
         let backends = backend.into_backends();
@@ -554,9 +776,9 @@ impl R2D2 {
         Ok(repo)
     }
 
-    pub fn endpoint_url(&self) -> String {
-        format!("https://{}.r2.cloudflarestorage.com", &self.account_id,)
-    }
+    // pub fn endpoint_url(&self) -> String {
+    //     format!("https://{}.r2.cloudflarestorage.com", &self.account_id,)
+    // }
 
     pub fn build_url(
         &self,
@@ -567,7 +789,11 @@ impl R2D2 {
             endpoint = endpoint.strip_prefix("/").unwrap_or(endpoint);
             Url::parse(CLOUDFLARE_API).ok()?
         } else {
-            let base_url = format!("{}/accounts/{}/r2/", CLOUDFLARE_API, self.account_id);
+            let base_url = format!(
+                "{}/accounts/{}/r2/",
+                CLOUDFLARE_API,
+                self.account_id.as_ref()?
+            );
             Url::parse(&base_url).ok()?
         };
 
@@ -582,6 +808,22 @@ impl R2D2 {
         let client = Client::new();
         let url = self.build_url(endpoint)?.to_string();
         let request = client.get(url);
+
+        self.headers().map(|headers| request.headers(headers))
+    }
+
+    pub fn request_post<T: Serialize + ?Sized>(
+        &self,
+        endpoint: &str,
+        json: Option<&T>,
+    ) -> Option<RequestBuilder> {
+        let client = Client::new();
+        let url = self.build_url(endpoint)?.to_string();
+        let mut request = client.post(url);
+
+        if let Some(json_data) = json {
+            request = request.json(json_data)
+        }
 
         self.headers().map(|headers| request.headers(headers))
     }
@@ -601,7 +843,7 @@ impl R2D2 {
 
     pub fn headers(&self) -> Option<HeaderMap> {
         let mut headers = HeaderMap::new();
-        let bearer = format!("Bearer {}", self.apikey);
+        let bearer = format!("Bearer {}", self.apikey.as_ref()?);
         headers.insert("Authorization", bearer.parse().ok()?);
 
         Some(headers)
@@ -625,6 +867,13 @@ impl R2D2 {
         bucket: Option<String>,
     ) {
         self.bucket = bucket;
+    }
+
+    pub fn set_repo_password(
+        &mut self,
+        password: String,
+    ) {
+        self.repo_password = Some(password);
     }
 
     // medium level (api endpoints):
@@ -654,6 +903,20 @@ impl R2D2 {
         bucket: Option<String>,
     ) -> PyResult<BucketData> {
         api_to_python!(self, bucket, bucket)
+    }
+
+    pub async fn bucket_exists(
+        &self,
+        bucket: Option<String>,
+    ) -> anyhow::Result<bool> {
+        let info = self.bucket(bucket).await?;
+
+        // returns false if any error matches ERROCODE_BUCKET_NOT_EXIST:
+        Ok(info.errors.is_none_or(|errors| {
+            !errors
+                .iter()
+                .any(|error| error.code == ERROCODE_BUCKET_NOT_EXIST)
+        }))
     }
 
     pub async fn bucket_domains(
@@ -731,7 +994,7 @@ impl R2D2 {
 
     pub async fn list(
         &self,
-        _options: Option<ListOptions>,
+        _options: Option<ListBucketOptions>,
     ) -> anyhow::Result<ApiResponse<BucketResultData>> {
         let Some(request) = self.request_get("buckets") else {
             bail!("Request for '{}' could not be set up.", "usage");
@@ -747,7 +1010,7 @@ impl R2D2 {
     /// List buckets
     pub async fn list_py(
         &self,
-        options: Option<ListOptions>,
+        options: Option<ListBucketOptions>,
     ) -> PyResult<Vec<BucketData>> {
         // todo: cursor (for pagination), direction, name_contains, order, per_page, start_after
         let data = api_to_python!(self, list, options)?;
@@ -755,10 +1018,40 @@ impl R2D2 {
         Ok(data.buckets)
     }
 
+    pub async fn create_bucket(
+        &self,
+        bucket: &str,
+        options: Option<CreateBucketOptions>,
+    ) -> anyhow::Result<ApiResponse<BucketData>> {
+        let options = options.unwrap_or_default();
+
+        let body = options.body.unwrap_or_else(|| CreateBucketBody {
+            name: bucket.to_owned(),
+        });
+
+        let Some(mut request) = self.request_post("buckets", Some(&body)) else {
+            bail!("Request for '{}' could not be set up.", "create bucket");
+        };
+
+        if let Some(headers) = options.headers {
+            request = request.headers(headers.into())
+        }
+
+        request.send_and_parse().await
+    }
+
+    pub async fn create_bucket_py(
+        &self,
+        bucket: &str,
+        options: Option<CreateBucketOptions>,
+    ) -> PyResult<BucketData> {
+        api_to_python!(self, create_bucket, bucket, options)
+    }
+
     pub async fn delete_bucket(
         &self,
         bucket: &str,
-        _options: Option<DeleteOptions>,
+        _options: Option<DeleteBucketOptions>,
     ) -> anyhow::Result<ApiResponse<EmptyResponse>> {
         let endpoint = format!("buckets/{bucket}");
         let Some(request) = self.request_delete(&endpoint) else {
@@ -771,11 +1064,22 @@ impl R2D2 {
     pub async fn delete_bucket_py(
         &self,
         bucket: &str,
-        options: Option<DeleteOptions>,
+        options: Option<DeleteBucketOptions>,
     ) -> PyResult<EmptyResponse> {
-        let data = api_to_python!(self, delete_bucket, bucket, options)?;
+        api_to_python!(self, delete_bucket, bucket, options)
+    }
+}
 
-        Ok(data)
+/// Deliberately without credentials, so a stray `{:?}` can never print secrets.
+impl Debug for R2D2 {
+    fn fmt(
+        &self,
+        f: &mut Formatter<'_>,
+    ) -> std::fmt::Result {
+        f.debug_struct("R2D2")
+            .field("bucket", &self.bucket)
+            .field("endpoint_url", &self.endpoint_url)
+            .finish_non_exhaustive()
     }
 }
 
@@ -798,3 +1102,342 @@ impl Display for R2D2 {
 //         provider::future::ProvideCredentials::new(self.aws_credentials())
 //     }
 // }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::fs;
+    use tempfile::TempDir;
+
+    const FULL: &str = "R2_ACCOUNT_ID=account\nR2_API_TOKEN=token\nR2_ACCESS_KEY_ID=key\nR2_SECRET_ACCESS_KEY=secret\nR2_BUCKET=bucket\nR2_REPO_PASSWORD=password\n";
+
+    /// Sources that only point into a temp dir, so the real `~/.r2` and environment never leak into tests.
+    fn sources(dir: &TempDir) -> ConfigSources {
+        ConfigSources {
+            global: vec![
+                dir.path().join("global-config.r2"),
+                dir.path().join("global.r2"),
+            ],
+            project: vec![dir.path().join(".r2"), dir.path().join(".env")],
+            explicit: None,
+            allow_missing_explicit: false,
+            env: BTreeMap::new(),
+        }
+    }
+
+    fn env(pairs: &[(&str, &str)]) -> BTreeMap<String, String> {
+        pairs
+            .iter()
+            .map(|(key, value)| ((*key).to_string(), (*value).to_string()))
+            .collect()
+    }
+
+    #[test]
+    fn complete_project_file_is_enough() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        fs::write(dir.path().join(".r2"), FULL).expect("write");
+
+        let r2 = R2D2::from_sources(&sources(&dir), Requirements::ALL).expect("complete");
+
+        assert_eq!(r2.bucket.as_deref(), Some("bucket"));
+        assert_eq!(r2.endpoint_url, "https://account.r2.cloudflarestorage.com");
+        assert!(r2.is_cloudflare());
+        assert!(r2.has_api_access());
+    }
+
+    #[test]
+    fn export_prefix_and_quotes_are_understood() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        fs::write(
+            dir.path().join(".r2"),
+            "# comment\nexport R2_BUCKET=\"quoted-bucket\"\nexport R2_REPO_PASSWORD='with space'\n",
+        )
+        .expect("write");
+
+        let settings = R2D2Builder::from_sources(&sources(&dir)).expect("parses");
+
+        assert_eq!(settings.bucket.as_deref(), Some("quoted-bucket"));
+        assert_eq!(settings.repo_password.as_deref(), Some("with space"));
+    }
+
+    #[test]
+    fn precedence_is_global_then_project_then_environment() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        fs::write(dir.path().join("global-config.r2"), FULL).expect("write");
+        fs::write(dir.path().join("global.r2"), "R2_BUCKET=from-home\n").expect("write");
+
+        let mut sources = sources(&dir);
+        let bucket = |sources: &ConfigSources| {
+            R2D2::from_sources(sources, Requirements::ALL)
+                .expect("complete")
+                .bucket
+                .expect("bucket")
+        };
+
+        // ~/.r2 beats ~/.config/.r2
+        assert_eq!(bucket(&sources), "from-home");
+
+        // the project file beats the global ones, and still gets everything else from them
+        fs::write(dir.path().join(".r2"), "R2_BUCKET=from-project\n").expect("write");
+        assert_eq!(bucket(&sources), "from-project");
+
+        fs::write(dir.path().join(".env"), "R2_BUCKET=from-dotenv\n").expect("write");
+        assert_eq!(bucket(&sources), "from-dotenv");
+
+        // environment variables beat every file
+        sources.env = env(&[("R2_BUCKET", "from-env")]);
+        assert_eq!(bucket(&sources), "from-env");
+
+        // and a command line flag beats the environment
+        let sources = sources.with_override("R2_BUCKET", Some("from-flag"));
+        assert_eq!(bucket(&sources), "from-flag");
+    }
+
+    #[test]
+    fn explicit_config_replaces_project_files() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        fs::write(dir.path().join("global.r2"), FULL).expect("write");
+        fs::write(
+            dir.path().join(".r2"),
+            "R2_BUCKET=from-project\nR2_REGION=project-region\n",
+        )
+        .expect("write");
+        fs::write(dir.path().join("other.r2"), "R2_BUCKET=from-explicit\n").expect("write");
+
+        let mut sources = sources(&dir);
+        sources.explicit = Some(dir.path().join("other.r2"));
+
+        let r2 = R2D2::from_sources(&sources, Requirements::ALL).expect("complete");
+        assert_eq!(r2.bucket.as_deref(), Some("from-explicit"));
+        assert_eq!(
+            r2.s3_region, None,
+            "./.r2 is not read when --config is given"
+        );
+
+        // environment still wins
+        sources.env = env(&[("R2_BUCKET", "from-env")]);
+        let r2 = R2D2::from_sources(&sources, Requirements::ALL).expect("complete");
+        assert_eq!(r2.bucket.as_deref(), Some("from-env"));
+    }
+
+    #[test]
+    fn missing_explicit_config_is_an_error() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        fs::write(dir.path().join(".r2"), FULL).expect("write");
+
+        let mut sources = sources(&dir);
+        sources.explicit = Some(dir.path().join("nope.r2"));
+
+        let err = R2D2::from_sources(&sources, Requirements::ALL).expect_err("missing file");
+        assert!(err.to_string().contains("nope.r2"), "{err}");
+        assert!(err.to_string().contains("does not exist"), "{err}");
+    }
+
+    #[test]
+    fn init_may_point_at_a_config_file_that_does_not_exist_yet() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        fs::write(dir.path().join("global.r2"), FULL).expect("write");
+
+        let mut sources = sources(&dir);
+        sources.explicit = Some(dir.path().join("new.r2"));
+        sources.allow_missing_explicit = true;
+
+        let r2 = R2D2::from_sources(&sources, Requirements::ALL).expect("global config is enough");
+        assert_eq!(r2.bucket.as_deref(), Some("bucket"));
+    }
+
+    #[test]
+    fn repository_password_can_be_left_for_later() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        fs::write(
+            dir.path().join(".r2"),
+            FULL.replace("R2_REPO_PASSWORD=password\n", ""),
+        )
+        .expect("write");
+
+        let err = R2D2::from_sources(&sources(&dir), Requirements::ALL).expect_err("no password");
+        assert!(
+            err.to_string().contains("Missing: R2_REPO_PASSWORD\n"),
+            "{err}"
+        );
+
+        let mut r2 = R2D2::from_sources(&sources(&dir), Requirements::ALL.without_repo_password())
+            .expect("fine without");
+        assert!(
+            r2.clone().into_rustic().is_err(),
+            "no repository access without a password"
+        );
+
+        r2.set_repo_password("later".to_string());
+        assert!(r2.into_rustic().is_ok());
+    }
+
+    #[test]
+    fn debug_output_contains_no_credentials() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        fs::write(dir.path().join(".r2"), FULL).expect("write");
+
+        let r2 = R2D2::from_sources(&sources(&dir), Requirements::ALL).expect("complete");
+        let debug = format!("{r2:?}");
+
+        assert!(debug.contains("bucket"), "{debug}");
+        for secret in ["token", "secret", "password"] {
+            assert!(!debug.contains(secret), "{debug}");
+        }
+    }
+
+    #[test]
+    fn missing_keys_are_listed() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        fs::write(
+            dir.path().join(".r2"),
+            "R2_ACCOUNT_ID=account\nR2_BUCKET=bucket\n",
+        )
+        .expect("write");
+
+        let err = R2D2::from_sources(&sources(&dir), Requirements::ALL).expect_err("incomplete");
+        let message = err.to_string();
+
+        for key in [
+            "R2_API_TOKEN",
+            "R2_ACCESS_KEY_ID",
+            "R2_SECRET_ACCESS_KEY",
+            "R2_REPO_PASSWORD",
+        ] {
+            assert!(
+                message.contains(key),
+                "{key} should be reported in: {message}"
+            );
+        }
+        assert!(!message.contains("R2_BUCKET"), "{message}");
+        assert!(!message.contains("R2_ACCOUNT_ID"), "{message}");
+        assert!(message.contains("r2-d2 init"), "{message}");
+        assert!(message.contains("environment variables"), "{message}");
+    }
+
+    #[test]
+    fn no_config_at_all_lists_everything() {
+        let dir = tempfile::tempdir().expect("tempdir");
+
+        let err = R2D2::from_sources(&sources(&dir), Requirements::ALL).expect_err("empty");
+
+        assert!(err.to_string().contains(
+            "R2_ACCOUNT_ID, R2_API_TOKEN, R2_ACCESS_KEY_ID, R2_SECRET_ACCESS_KEY, R2_BUCKET, R2_REPO_PASSWORD"
+        ));
+    }
+
+    #[test]
+    fn empty_values_count_as_missing() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        fs::write(
+            dir.path().join(".r2"),
+            FULL.replace("R2_BUCKET=bucket", "R2_BUCKET="),
+        )
+        .expect("write");
+
+        let mut sources = sources(&dir);
+        let err = R2D2::from_sources(&sources, Requirements::ALL).expect_err("empty bucket");
+        assert!(err.to_string().contains("Missing: R2_BUCKET\n"), "{err}");
+
+        // an empty environment variable does not wipe out a value from a file either
+        fs::write(dir.path().join(".r2"), FULL).expect("write");
+        sources.env = env(&[("R2_BUCKET", "")]);
+        let r2 = R2D2::from_sources(&sources, Requirements::ALL).expect("complete");
+        assert_eq!(r2.bucket.as_deref(), Some("bucket"));
+    }
+
+    #[test]
+    fn repository_commands_do_not_need_the_api_token() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let mut sources = sources(&dir);
+        sources.env = env(&[
+            ("R2_ACCESS_KEY_ID", "key"),
+            ("R2_SECRET_ACCESS_KEY", "secret"),
+            ("R2_BUCKET", "bucket"),
+            ("R2_REPO_PASSWORD", "password"),
+        ]);
+
+        // neither an account id nor an endpoint: we would not know where to connect to
+        let err = R2D2::from_sources(&sources, Requirements::REPOSITORY).expect_err("no endpoint");
+        assert!(
+            err.to_string().contains("R2_ACCOUNT_ID (or R2_ENDPOINT)"),
+            "{err}"
+        );
+
+        // an account id is enough to derive the R2 endpoint
+        sources
+            .env
+            .insert("R2_ACCOUNT_ID".to_string(), "account".to_string());
+        let r2 = R2D2::from_sources(&sources, Requirements::REPOSITORY).expect("complete");
+        assert_eq!(r2.endpoint_url, "https://account.r2.cloudflarestorage.com");
+        assert!(!r2.has_api_access());
+        assert!(R2D2::from_sources(&sources, Requirements::ALL).is_err());
+
+        // or a custom endpoint, e.g. another S3-compatible service
+        sources.env.remove("R2_ACCOUNT_ID");
+        sources.env.insert(
+            "R2_ENDPOINT".to_string(),
+            "http://localhost:9000".to_string(),
+        );
+        let r2 = R2D2::from_sources(&sources, Requirements::REPOSITORY).expect("complete");
+        assert_eq!(r2.endpoint_url, "http://localhost:9000");
+        assert!(!r2.is_cloudflare());
+        assert!(
+            r2.build_url("buckets").is_none(),
+            "no Cloudflare API without an account"
+        );
+        assert!(r2.headers().is_none());
+    }
+
+    #[test]
+    fn invalid_config_file_is_reported_without_leaking_its_contents() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        fs::write(
+            dir.path().join(".r2"),
+            "R2_BUCKET=bucket\nR2_REPO_PASSWORD=sup3r s3cret value\n",
+        )
+        .expect("write");
+
+        let err = R2D2::from_sources(&sources(&dir), Requirements::ALL).expect_err("invalid");
+        let message = format!("{err:#}");
+
+        assert!(message.contains(".r2"), "{message}");
+        assert!(message.contains("line 2"), "{message}");
+        assert!(!message.contains("sup3r"), "{message}");
+        assert!(!message.contains("s3cret"), "{message}");
+    }
+
+    #[test]
+    fn unparsable_dotenv_is_skipped() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        fs::write(dir.path().join(".r2"), FULL).expect("write");
+        fs::write(
+            dir.path().join(".env"),
+            "SOME OTHER TOOL: syntax we do not know\n",
+        )
+        .expect("write");
+
+        let r2 = R2D2::from_sources(&sources(&dir), Requirements::ALL).expect("still complete");
+        assert_eq!(r2.bucket.as_deref(), Some("bucket"));
+    }
+
+    #[test]
+    fn unsaved_project_settings_skip_secrets_and_stored_values() {
+        let stored = R2D2Builder::from_map(&env(&[("R2_BUCKET", "bucket"), ("R2_REGION", "old")]));
+        let wanted = R2D2Builder::from_map(&env(&[
+            ("R2_BUCKET", "bucket"),
+            ("R2_REGION", "new"),
+            ("R2_ENDPOINT", "http://localhost:9000"),
+            ("R2_SECRET_ACCESS_KEY", "secret"),
+            ("R2_REPO_PASSWORD", "password"),
+        ]));
+
+        assert_eq!(
+            wanted.unsaved_project_settings(&stored),
+            env(&[
+                ("R2_REGION", "new"),
+                ("R2_ENDPOINT", "http://localhost:9000")
+            ])
+        );
+    }
+}

@@ -147,3 +147,64 @@ impl<T> UnwrapIntoPythonError<T> for anyhow::Result<T> {
         self.map_err(|e| PyRuntimeError::new_err(fmt_error(&e)))
     }
 }
+
+#[derive(Clone, Copy)]
+pub struct MaskOptions {
+    show_head: usize,
+    show_tail: usize,
+    mask: &'static str,
+}
+
+impl Default for MaskOptions {
+    fn default() -> Self {
+        Self {
+            show_head: 4,
+            show_tail: 4,
+            mask: "***",
+        }
+    }
+}
+
+pub fn mask_secret_with_options<S: AsRef<str>>(
+    existing: S,
+    opts: MaskOptions,
+) -> String {
+    let existing = existing.as_ref();
+    if existing.is_empty() {
+        return String::new();
+    }
+    let len = existing.chars().count();
+    if len <= opts.show_head + opts.show_tail {
+        return opts.mask.to_string();
+    }
+    let head: String = existing.chars().take(opts.show_head).collect();
+    let tail: String = existing
+        .chars()
+        .rev()
+        .take(opts.show_tail)
+        .collect::<Vec<_>>()
+        .into_iter()
+        .rev()
+        .collect();
+    format!("{}{}{}", head, opts.mask, tail)
+}
+
+pub fn mask_secret<S: AsRef<str>>(existing: S) -> String {
+    mask_secret_with_options(existing, Default::default())
+}
+
+/// Run blocking (rustic) code on tokio's blocking thread pool, so the async workers stay free.
+pub async fn run_blocking<T: Send + 'static>(
+    task: impl FnOnce() -> anyhow::Result<T> + Send + 'static
+) -> anyhow::Result<T> {
+    tokio::task::spawn_blocking(task)
+        .await
+        .map_err(|err| anyhow::anyhow!("Background task failed: {err}"))?
+}
+
+/// Format a number of bytes for humans, e.g. `1.50 MB`.
+pub fn human_bytes(bytes: u64) -> String {
+    let byte = byte_unit::Byte::from_u64(bytes).get_appropriate_unit(byte_unit::UnitType::Decimal);
+
+    format!("{byte:#.2}")
+}
