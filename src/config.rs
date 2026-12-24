@@ -1,4 +1,5 @@
 use crate::commands::init::prompt_bucket_name;
+use crate::commands::wipe::do_confirm_with_initial;
 use crate::helpers::mask_secret;
 use anyhow::{Context, bail};
 use dotenvy::from_path_iter;
@@ -423,15 +424,29 @@ pub fn generate_repo_password() -> String {
     rustic_core::Id::random().to_hex().as_str().to_owned()
 }
 
+/// What to do about S3 access keys that are not configured yet.
+#[derive(Debug, Clone, Copy, Eq, PartialEq)]
+pub enum MissingKeys {
+    /// Ask for them.
+    Ask,
+    /// Offer to create keys for just this bucket first (`yes`/`no`: the answer, when it was given up front).
+    OfferToCreate { yes: bool, no: bool },
+}
+
+/// Where to get S3 credentials by hand, for when r2-d2 can not create them.
+pub const ACCESS_KEYS_HINT: &str = "Create an R2 API token yourself (Dashboard: R2 -> Manage API tokens -> Create API token; permission `Object Read & Write`, applied to this bucket only) and use its S3 credentials as `R2_ACCESS_KEY_ID` and `R2_SECRET_ACCESS_KEY`.";
+
 /// Ask for the bucket-level settings and store them in `target`, or in a location the user picks.
 ///
 /// `extra` holds settings to store alongside, e.g. a custom endpoint that so far only lives in the environment.
-/// Returns the file the settings were written to.
+/// Returns the file the settings were written to, and whether access keys still have to be created (the user
+/// took the offer; that has to wait until the bucket exists).
 pub async fn prompt_bucket_config(
     cli_bucket: Option<String>,
     extra: BTreeMap<String, String>,
     target: Option<&Path>,
-) -> anyhow::Result<PathBuf> {
+    missing_keys: MissingKeys,
+) -> anyhow::Result<(PathBuf, bool)> {
     let bucket_path = match target {
         Some(path) => path.to_path_buf(),
         None => prompt_bucket_config_location()?,
@@ -455,17 +470,42 @@ pub async fn prompt_bucket_config(
             .get("R2_SECRET_ACCESS_KEY")
             .is_none_or(String::is_empty);
 
-    if keys_missing {
-        // todo: automatically create bucket-scoped access keys using the provided API token
-        //  (in progress in `rs-cloudflare-api`); first check permissions at `/user/tokens/permission_groups`
-        // fixme: using only bucket-level access should also work (allow ACCOUNT none) albeit with less automatic functionality
-        cliclack::log::info(
-            "No R2 access keys found. Create an R2 API token (Dashboard: R2 -> Manage API tokens) and enter its S3 credentials below.",
-        )?;
+    // half a pair is completed by hand, not replaced by a new pair
+    let no_keys = ["R2_ACCESS_KEY_ID", "R2_SECRET_ACCESS_KEY"]
+        .iter()
+        .all(|key| existing.get(*key).is_none_or(String::is_empty));
+
+    let create_keys = match missing_keys {
+        MissingKeys::OfferToCreate { yes, no } if no_keys => do_confirm_with_initial(
+            format!(
+                "No R2 access keys found. Create keys that only work for bucket `{chosen_bucket}` now? (uses your API token, which has to be allowed to create API tokens)"
+            ),
+            yes,
+            no,
+            true,
+        ),
+        _ => false,
+    };
+
+    // Bucket and whatever came along first; the keys follow
+    let mut bucket_vars = extra;
+    bucket_vars.insert("R2_BUCKET".to_string(), chosen_bucket);
+    write_env_file(&bucket_path, &bucket_vars).await?;
+
+    if !create_keys {
+        if keys_missing {
+            cliclack::log::info(format!("No R2 access keys found. {ACCESS_KEYS_HINT}"))?;
+        }
+        prompt_access_keys(&bucket_path).await?;
     }
 
-    // Collect keys (with defaults)
-    let mut bucket_vars = extra;
+    Ok((bucket_path, create_keys))
+}
+
+/// Ask for the S3 access keys and store them in `path`; what is already there is offered as the default.
+pub async fn prompt_access_keys(path: &Path) -> anyhow::Result<()> {
+    let existing = read_configfile(path).unwrap_or_default();
+    let mut key_vars = BTreeMap::new();
 
     {
         let mut input = cliclack::Input::new(
@@ -477,7 +517,7 @@ pub async fn prompt_bucket_config(
             input = input.placeholder("your-access-key-id");
         }
         let val: String = input.interact()?;
-        bucket_vars.insert("R2_ACCESS_KEY_ID".to_string(), val);
+        key_vars.insert("R2_ACCESS_KEY_ID".to_string(), val);
     }
 
     {
@@ -505,16 +545,11 @@ pub async fn prompt_bucket_config(
             } else {
                 entered
             };
-        bucket_vars.insert("R2_SECRET_ACCESS_KEY".to_string(), val);
+        key_vars.insert("R2_SECRET_ACCESS_KEY".to_string(), val);
     }
 
-    // Bucket last
-    bucket_vars.insert("R2_BUCKET".to_string(), chosen_bucket);
-
-    // Save once (writer preserves comments and appends new keys; order is enforced by its logic)
-    write_env_file(&bucket_path, &bucket_vars).await?;
-
-    Ok(bucket_path)
+    // Save once (writer preserves comments and appends new keys)
+    write_env_file(path, &key_vars).await
 }
 
 #[cfg(test)]
